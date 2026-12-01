@@ -12,9 +12,12 @@ public class DrivingRL : ModuleRules
 			"CoreUObject",
 			"Engine",
 			"ChaosVehicles",
-			"PhysicsCore"
+			"PhysicsCore",
+			// Learning Agents (names checked against the 5.8 plugin)
+			"Learning",
+			"LearningTraining",
+			"LearningAgents",
+			"LearningAgentsTraining"
 		});
-
-		// Learning Agents modules are added in Phase 2, after checking their names in the 5.8 plugin.
 	}
 }

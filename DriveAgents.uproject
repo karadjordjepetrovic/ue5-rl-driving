@@ -44,6 +44,10 @@
 		{
 			"Name": "LearningAgents",
 			"Enabled": true
+		},
+		{
+			"Name": "LearningCore",
+			"Enabled": true
 		}
 	]
 }

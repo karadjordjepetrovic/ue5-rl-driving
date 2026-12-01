@@ -72,3 +72,14 @@ improved version from the next module and becomes the real baseline for Phase 3.
 - The policy is **recurrent** (memory state 64). Keep that for parity; in Phase 3, try `bUseMemory = false` as an ablation, since a memoryless policy is easier to reason about.
 - Inference with zero action noise is already deterministic on the network side; any remaining variation comes from physics.
 - The 5.5 tutorial's reward ignores progress direction; Epic's own note says this stops cars learning real racing lines. That's a Phase 4 reward experiment.
+
+## Deviations from the tutorial (UE 5.8, C++)
+
+| Item | Tutorial (5.5, Blueprint) | This project | Why |
+|---|---|---|---|
+| Observation scaling | built-in default scales | manual: location / 100, velocity / 200 | 5.8 removed default scaling (Manual, scale 1); values are believed to match 5.5 defaults (recollection, not checked against 5.5 source) |
+| Trainer script | default | `learning_core.train_ppo` set explicitly | 5.8 default `TrainerFileName` is `train_behavior_cloning` |
+| Trainer start-up timeout | 10 s | 60 s | first PyTorch/CUDA start on Windows can exceed 10 s |
+| Flipped cars | not handled | -10 penalty + termination when up-vector below horizontal | flipped cars wasted episodes until the 512-step limit |
+| Car | BP_SportsCar_Pawn | `ADrivingPawn` (C++), same mesh/wheels/engine values, no controller needed | C++-only project |
+| Infer mode | separate manager | `Mode = Infer` on the same manager; always loads saved weights | avoids accidentally reinitializing trained networks |
