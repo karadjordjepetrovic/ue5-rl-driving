@@ -11,5 +11,6 @@ public class DriveAgentsEditorTarget : TargetRules
 		DefaultBuildSettings = BuildSettingsVersion.V7;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8;
 		ExtraModuleNames.Add("DriveAgents");
+		ExtraModuleNames.Add("DrivingRL");
 	}
 }

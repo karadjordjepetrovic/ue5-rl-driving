@@ -18,7 +18,6 @@ public class DriveAgents : ModuleRules
 			"PhysicsCore",
 			"UMG",
 			"Slate"
-            "Learning", "LearningAgents", "LearningAgentsTraining", "LearningTraining"
 		});
 
 		PublicIncludePaths.AddRange(new string[] {

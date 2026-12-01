@@ -10,4 +10,5 @@ DerivedDataCache/
 *.opensdf
 *.sdf
 Plugins/*/Binaries/
-Plugins/*/Intermediate/*.slnx
+Plugins/*/Intermediate/
+*.slnx
