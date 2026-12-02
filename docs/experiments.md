@@ -2,6 +2,23 @@
 
 One entry per run. Newest first.
 
+## #3 — Eval harness: baseline vs stage A (2026-12-02)
+
+- **Harness:** `ADrivingEvalManager`, 8 cars evenly spaced on the centre line, fixed 60 Hz, 10 Hz decisions, 5 flying laps per car, no exploration noise
+- **Raw data:** `Saved/Eval/summary.csv`, `baseline_20261202_090021.csv`, `stageA_20261202_090312.csv`
+
+| Driver | Flying laps | Best | Mean | Std | Mean dev | Max dev | Mean speed | Steer change | Off-tracks |
+|---|---|---|---|---|---|---|---|---|---|
+| Baseline (#1) | 46 | 18.20 s | 18.29 s | 0.29 s | 578 cm | 771 cm | 62.9 km/h | 0.0023 | 4 |
+| Stage A (#2) | 40 | **9.40 s** | **9.40 s** | 0.00 s | 422 cm | 425 cm | 98.2 km/h | 0.0000 | 0 |
+
+Findings:
+- Stage A is ~2x faster than the baseline, with zero off-tracks.
+- Both results are geometrically consistent: stage A holds a circle ~4.2 m *inside* the centre line (r ≈ 40.8 m, 256 m lap at 27.3 m/s = 9.4 s); the baseline runs ~5.8 m *outside* (r ≈ 50.8 m, 319 m at 17.5 m/s = 18.2 s).
+- Stage A found the optimal policy for a circle: constant steering + constant throttle (steer change 0, std 0). It rides the inside kerb, using the 8 m tolerance before the penalty.
+- The baseline is under-tuned, not a strong reference: the corner-speed rule caps it at ~66 km/h on a constant 45 m radius, and it understeers wide.
+- The circular track can't separate good from great drivers: the optimal solution is a constant input. Next: evaluate on a held-out track with straights and varying corners.
+
 ## #2 — PPO stage A, tutorial parity (2026-12-01)
 
 - **Driver:** Learning Agents PPO, `ADrivingTrainingManager` (Train), networks `DA_Driving{Encoder,Policy,Decoder,Critic}`

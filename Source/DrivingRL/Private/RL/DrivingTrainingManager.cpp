@@ -33,6 +33,12 @@ void ADrivingTrainingManager::BeginPlay()
 {
 	Super::BeginPlay();
 
+	if (Mode == EDrivingMode::Disabled)
+	{
+		SetActorTickEnabled(false);
+		return;
+	}
+
 	if (!Track)
 	{
 		for (TActorIterator<ATrackSpline> It(GetWorld()); It; ++It)

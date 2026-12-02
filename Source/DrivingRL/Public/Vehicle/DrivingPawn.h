@@ -36,6 +36,10 @@ public:
 
 	float GetWheelBase() const { return WheelBase; }
 
+	/** Last values passed to ApplyControls (after clamping). */
+	float GetLastSteer() const { return LastSteer; }
+	float GetLastThrottleBrake() const { return LastThrottleBrake; }
+
 	UChaosWheeledVehicleMovementComponent* GetChaosMovement() const;
 
 protected:
@@ -61,4 +65,8 @@ protected:
 	/** Front-to-rear axle distance, used by the pure-pursuit baseline. */
 	UPROPERTY(EditAnywhere, Category = "Vehicle", meta = (Units = "cm"))
 	float WheelBase = 270.0f;
+
+private:
+	float LastSteer = 0.0f;
+	float LastThrottleBrake = 0.0f;
 };

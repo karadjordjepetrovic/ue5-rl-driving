@@ -135,9 +135,11 @@ void ADrivingPawn::ApplyControls(float Steer, float ThrottleBrake)
 {
 	UChaosWheeledVehicleMovementComponent* Move = GetChaosMovement();
 
-	Move->SetSteeringInput(FMath::Clamp(Steer, -1.0f, 1.0f));
+	LastSteer = FMath::Clamp(Steer, -1.0f, 1.0f);
+	Move->SetSteeringInput(LastSteer);
 
 	const float TB = FMath::Clamp(ThrottleBrake, -1.0f, 1.0f);
+	LastThrottleBrake = TB;
 	if (TB > 0.0f)
 	{
 		Move->SetThrottleInput(TB);

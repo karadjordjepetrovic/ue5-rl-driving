@@ -23,6 +23,8 @@ enum class EDrivingMode : uint8
 	Train,
 	/** Run the trained policy, no Python, no exploration noise. */
 	Infer,
+	/** Do nothing (e.g. while a DrivingEvalManager runs in the same level). */
+	Disabled,
 };
 
 /**

@@ -1,0 +1,174 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "Baseline/PurePursuit.h"
+#include "LearningAgentsPolicy.h"
+#include "DrivingEvalManager.generated.h"
+
+class ADrivingPawn;
+class ATrackSpline;
+class ULearningAgentsManager;
+class ULearningAgentsNeuralNetwork;
+class UDrivingInteractor;
+
+UENUM()
+enum class EEvalDriver : uint8
+{
+	/** Scripted pure-pursuit controller (experiments #1). */
+	Baseline,
+	/** Trained Learning Agents policy, no exploration noise. */
+	Policy,
+};
+
+/**
+ * Phase 3 evaluation harness. Same conditions for every driver:
+ *  - cars start evenly spaced on the centre line, facing along the track (no randomness)
+ *  - fixed 60 Hz time step, 10 Hz decisions
+ *  - each car drives until it has LapsPerCar flying laps (or MaxEvalTime)
+ *  - off-track (> 8 m) or flipped: counted, car respawns on the centre line, lap discarded
+ * Writes Saved/Eval/<RunLabel>_<time>.csv (one row per lap) and appends one row to Saved/Eval/summary.csv.
+ * Place one in the level; set the Training Manager's Mode to Disabled.
+ */
+UCLASS()
+class DRIVINGRL_API ADrivingEvalManager : public AActor
+{
+	GENERATED_BODY()
+
+public:
+	ADrivingEvalManager();
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void Tick(float DeltaSeconds) override;
+
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	EEvalDriver Driver = EEvalDriver::Policy;
+
+	/** Name used in the CSV files, e.g. "baseline", "stageA". */
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	FString RunLabel = TEXT("run");
+
+	/** Optional; found automatically if empty. */
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	TObjectPtr<ATrackSpline> Track;
+
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	TSubclassOf<ADrivingPawn> CarClass;
+
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (ClampMin = 1, ClampMax = 64))
+	int32 NumCars = 8;
+
+	/** Flying laps (not the first lap, not after a respawn) each car must complete. */
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (ClampMin = 1))
+	int32 LapsPerCar = 5;
+
+	/** Stop even if not all laps are done (sim seconds). */
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (Units = "s"))
+	float MaxEvalTime = 600.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (Units = "s"))
+	float DecisionInterval = 0.1f;
+
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (Units = "cm"))
+	float OffTrackDistance = 800.0f;
+
+	/** Same physics stepping as training. */
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	bool bFixedTimeStep = true;
+
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (EditCondition = "bFixedTimeStep"))
+	float FixedTimeStepHz = 60.0f;
+
+	/** End Play automatically when the evaluation is finished. */
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	bool bQuitWhenDone = true;
+
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	bool bViewFirstCar = true;
+
+	// --- Baseline driver
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Baseline")
+	FPurePursuitSettings BaselineController;
+
+	// --- Policy driver (must match how the networks were trained)
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUseLookahead = false;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	TObjectPtr<ULearningAgentsNeuralNetwork> EncoderNetwork;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	TObjectPtr<ULearningAgentsNeuralNetwork> PolicyNetwork;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	TObjectPtr<ULearningAgentsNeuralNetwork> DecoderNetwork;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	FLearningAgentsPolicySettings PolicySettings;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	int32 Seed = 1234;
+
+private:
+	struct FLapRecord
+	{
+		int32 Car = 0;
+		int32 Lap = 0;
+		float Time = 0.0f;
+		bool bFlying = false;
+		float MeanDev = 0.0f;
+		float MaxDev = 0.0f;
+		float MeanSpeedKmh = 0.0f;
+		float SteerChange = 0.0f; // mean |delta steering| per decision
+	};
+
+	struct FCarState
+	{
+		float LastDistance = 0.0f;
+		float Progress = 0.0f;
+		double LapStart = 0.0;
+		double DevSum = 0.0;
+		float DevMax = 0.0f;
+		double SpeedSum = 0.0;
+		double SteerChangeSum = 0.0;
+		int32 Samples = 0;
+		float LastSteer = 0.0f;
+		bool bFlyingLap = false;
+		int32 LapsCompleted = 0;
+		int32 FlyingLaps = 0;
+		int32 OffTracks = 0;
+		int32 Flips = 0;
+	};
+
+	UPROPERTY(VisibleAnywhere, Category = "Eval")
+	TObjectPtr<ULearningAgentsManager> AgentManager;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UDrivingInteractor> Interactor;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULearningAgentsPolicy> Policy;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<ADrivingPawn>> Cars;
+
+	TArray<FCarState> States;
+	TArray<FLapRecord> Laps;
+	double StartTime = 0.0;
+	bool bRunning = false;
+
+	// Restored in EndPlay
+	bool bPrevUseFixedTimeStep = false;
+	double PrevFixedDeltaTime = 0.0;
+	float PrevMaxPhysicsDeltaTime = 0.0f;
+	bool bChangedTimeStep = false;
+
+	FTransform TransformOnCentreLine(float Distance) const;
+	void StartLap(int32 Index, bool bFlying);
+	void Finish(const TCHAR* Reason);
+	void ViewFirstCar();
+};

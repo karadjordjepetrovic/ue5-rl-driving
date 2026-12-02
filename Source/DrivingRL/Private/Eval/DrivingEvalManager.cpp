@@ -1,0 +1,364 @@
+#include "Eval/DrivingEvalManager.h"
+#include "RL/DrivingInteractor.h"
+#include "Vehicle/DrivingPawn.h"
+#include "Track/TrackSpline.h"
+#include "DrivingRL.h"
+
+#include "LearningAgentsManager.h"
+#include "LearningAgentsNeuralNetwork.h"
+#include "Components/SplineComponent.h"
+#include "EngineUtils.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
+#include "HAL/FileManager.h"
+#include "Kismet/KismetSystemLibrary.h"
+#include "Misc/App.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "PhysicsEngine/PhysicsSettings.h"
+#include "TimerManager.h"
+
+ADrivingEvalManager::ADrivingEvalManager()
+{
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.TickInterval = DecisionInterval;
+
+	CarClass = ADrivingPawn::StaticClass();
+	AgentManager = CreateDefaultSubobject<ULearningAgentsManager>(TEXT("LearningAgentsManager"));
+}
+
+void ADrivingEvalManager::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (!Track)
+	{
+		for (TActorIterator<ATrackSpline> It(GetWorld()); It; ++It)
+		{
+			Track = *It;
+			break;
+		}
+	}
+	if (!Track || Track->GetLength() < 1000.0f)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("Eval: no usable ATrackSpline in the level."));
+		SetActorTickEnabled(false);
+		return;
+	}
+
+	if (bFixedTimeStep && FixedTimeStepHz > 1.0f)
+	{
+		bPrevUseFixedTimeStep = FApp::UseFixedTimeStep();
+		PrevFixedDeltaTime = FApp::GetFixedDeltaTime();
+		FApp::SetUseFixedTimeStep(true);
+		FApp::SetFixedDeltaTime(1.0 / FixedTimeStepHz);
+		if (UPhysicsSettings* Physics = UPhysicsSettings::Get())
+		{
+			PrevMaxPhysicsDeltaTime = Physics->MaxPhysicsDeltaTime;
+			Physics->MaxPhysicsDeltaTime = 1.0f / FixedTimeStepHz;
+		}
+		bChangedTimeStep = true;
+	}
+
+	SetActorTickInterval(DecisionInterval);
+
+	// Policy driver: interactor + policy only (no critic, no trainer, no Python).
+	if (Driver == EEvalDriver::Policy)
+	{
+		if (!EncoderNetwork || !PolicyNetwork || !DecoderNetwork)
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("Eval: Policy driver needs Encoder/Policy/Decoder network assets."));
+			SetActorTickEnabled(false);
+			return;
+		}
+
+		AgentManager->SetMaxAgentNum(NumCars);
+		ULearningAgentsManager* ManagerRef = AgentManager;
+
+		Interactor = NewObject<UDrivingInteractor>(AgentManager, TEXT("EvalInteractor"));
+		Interactor->Track = Track;
+		Interactor->bUseLookahead = bUseLookahead;
+		Interactor->SetupInteractor(ManagerRef);
+		ULearningAgentsInteractor* InteractorRef = Interactor;
+
+		Policy = ULearningAgentsPolicy::MakePolicy(
+			ManagerRef, InteractorRef, ULearningAgentsPolicy::StaticClass(), TEXT("EvalPolicy"),
+			EncoderNetwork, PolicyNetwork, DecoderNetwork,
+			false, false, false, PolicySettings, Seed);
+
+		if (!Policy)
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("Eval: MakePolicy failed (networks trained with different observations?), see LogLearning."));
+			SetActorTickEnabled(false);
+			return;
+		}
+	}
+
+	// Cars evenly spaced on the centre line. They ignore each other, so spacing only spreads them out.
+	FActorSpawnParameters Params;
+	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+	const float Length = Track->GetLength();
+	for (int32 i = 0; i < NumCars; ++i)
+	{
+		ADrivingPawn* Car = GetWorld()->SpawnActor<ADrivingPawn>(CarClass, TransformOnCentreLine(Length * i / NumCars), Params);
+		if (!Car)
+		{
+			continue;
+		}
+		Car->AddTickPrerequisiteActor(this);
+		Cars.Add(Car);
+		States.AddDefaulted();
+		StartLap(Cars.Num() - 1, false);
+
+		if (Driver == EEvalDriver::Policy)
+		{
+			AgentManager->AddAgent(Car);
+		}
+	}
+
+	StartTime = GetWorld()->GetTimeSeconds();
+	bRunning = true;
+
+	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s': %s driver, %d cars x %d flying laps, track %.0f m"),
+		*RunLabel, Driver == EEvalDriver::Policy ? TEXT("POLICY") : TEXT("BASELINE"),
+		Cars.Num(), LapsPerCar, Length / 100.0f);
+
+	if (bViewFirstCar && Cars.Num() > 0)
+	{
+		FTimerHandle Handle;
+		GetWorldTimerManager().SetTimer(Handle, this, &ADrivingEvalManager::ViewFirstCar, 0.5f, false);
+	}
+}
+
+void ADrivingEvalManager::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+
+	if (!bRunning)
+	{
+		return;
+	}
+
+	const double Now = GetWorld()->GetTimeSeconds();
+	const float Length = Track->GetLength();
+
+	// 1. Decide and act.
+	if (Driver == EEvalDriver::Policy)
+	{
+		Policy->RunInference(0.0f); // mean action, deterministic
+	}
+	else
+	{
+		for (ADrivingPawn* Car : Cars)
+		{
+			if (Car)
+			{
+				const FDriveCommand Cmd = PurePursuit::Compute(*Car, *Track, BaselineController);
+				Car->ApplyControls(Cmd.Steer, Cmd.ThrottleBrake);
+			}
+		}
+	}
+
+	// 2. Measure.
+	bool bAllDone = true;
+	for (int32 i = 0; i < Cars.Num(); ++i)
+	{
+		ADrivingPawn* Car = Cars[i];
+		FCarState& S = States[i];
+		if (!Car)
+		{
+			continue;
+		}
+
+		const FVector Location = Car->GetActorLocation();
+		const float Deviation = Track->GetDistanceFromTrack(Location);
+		const bool bFlipped = FVector::DotProduct(Car->GetActorUpVector(), FVector::UpVector) < 0.0f;
+
+		if (bFlipped || Deviation > OffTrackDistance)
+		{
+			bFlipped ? ++S.Flips : ++S.OffTracks;
+			// Respawn on the centre line where it left; the interrupted lap is discarded.
+			Car->ResetToTransform(TransformOnCentreLine(Track->GetClosestDistance(Location)));
+			StartLap(i, false);
+		}
+		else
+		{
+			const float Distance = Track->GetClosestDistance(Location);
+			S.Progress += Track->SignedDelta(S.LastDistance, Distance);
+			S.LastDistance = Distance;
+
+			S.DevSum += Deviation;
+			S.DevMax = FMath::Max(S.DevMax, Deviation);
+			S.SpeedSum += Car->GetForwardSpeed();
+			S.SteerChangeSum += FMath::Abs(Car->GetLastSteer() - S.LastSteer);
+			S.LastSteer = Car->GetLastSteer();
+			++S.Samples;
+
+			if (S.Progress >= Length)
+			{
+				FLapRecord& Lap = Laps.AddDefaulted_GetRef();
+				Lap.Car = i;
+				Lap.Lap = ++S.LapsCompleted;
+				Lap.Time = static_cast<float>(Now - S.LapStart);
+				Lap.bFlying = S.bFlyingLap;
+				Lap.MeanDev = S.DevSum / FMath::Max(1, S.Samples);
+				Lap.MaxDev = S.DevMax;
+				Lap.MeanSpeedKmh = (S.SpeedSum / FMath::Max(1, S.Samples)) * 0.036f;
+				Lap.SteerChange = S.SteerChangeSum / FMath::Max(1, S.Samples);
+
+				if (Lap.bFlying)
+				{
+					++S.FlyingLaps;
+				}
+				StartLap(i, true);
+			}
+		}
+
+		bAllDone &= (S.FlyingLaps >= LapsPerCar);
+	}
+
+	if (bAllDone)
+	{
+		Finish(TEXT("all laps done"));
+	}
+	else if (Now - StartTime > MaxEvalTime)
+	{
+		Finish(TEXT("time limit"));
+	}
+}
+
+FTransform ADrivingEvalManager::TransformOnCentreLine(float Distance) const
+{
+	const USplineComponent* Spline = Track->GetSpline();
+	const float D = Track->WrapDistance(Distance);
+	const FVector Location = Spline->GetLocationAtDistanceAlongSpline(D, ESplineCoordinateSpace::World) + FVector(0.0f, 0.0f, 50.0f);
+	const float Yaw = Spline->GetRotationAtDistanceAlongSpline(D, ESplineCoordinateSpace::World).Yaw;
+	return FTransform(FRotator(0.0f, Yaw, 0.0f), Location);
+}
+
+void ADrivingEvalManager::StartLap(int32 Index, bool bFlying)
+{
+	FCarState& S = States[Index];
+	const ADrivingPawn* Car = Cars[Index];
+
+	S.LastDistance = Track->GetClosestDistance(Car->GetActorLocation());
+	S.Progress = 0.0f;
+	S.LapStart = GetWorld()->GetTimeSeconds();
+	S.DevSum = 0.0;
+	S.DevMax = 0.0f;
+	S.SpeedSum = 0.0;
+	S.SteerChangeSum = 0.0;
+	S.Samples = 0;
+	S.LastSteer = Car->GetLastSteer();
+	S.bFlyingLap = bFlying;
+}
+
+void ADrivingEvalManager::Finish(const TCHAR* Reason)
+{
+	bRunning = false;
+
+	const FString Dir = FPaths::ProjectSavedDir() / TEXT("Eval");
+	IFileManager::Get().MakeDirectory(*Dir, true);
+	const FString Stamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
+	const FString DriverName = Driver == EEvalDriver::Policy ? TEXT("policy") : TEXT("baseline");
+
+	// Per-lap CSV.
+	FString Csv = TEXT("run,driver,car,lap,flying,lap_time_s,mean_dev_cm,max_dev_cm,mean_speed_kmh,steer_change\n");
+	for (const FLapRecord& L : Laps)
+	{
+		Csv += FString::Printf(TEXT("%s,%s,%d,%d,%d,%.3f,%.1f,%.1f,%.1f,%.4f\n"),
+			*RunLabel, *DriverName, L.Car, L.Lap, L.bFlying ? 1 : 0, L.Time, L.MeanDev, L.MaxDev, L.MeanSpeedKmh, L.SteerChange);
+	}
+	const FString LapFile = Dir / FString::Printf(TEXT("%s_%s.csv"), *RunLabel, *Stamp);
+	FFileHelper::SaveStringToFile(Csv, *LapFile);
+
+	// Summary over flying laps.
+	TArray<float> Times;
+	double DevSum = 0.0, SteerSum = 0.0, SpeedSum = 0.0;
+	float DevMax = 0.0f;
+	for (const FLapRecord& L : Laps)
+	{
+		if (L.bFlying)
+		{
+			Times.Add(L.Time);
+			DevSum += L.MeanDev;
+			DevMax = FMath::Max(DevMax, L.MaxDev);
+			SteerSum += L.SteerChange;
+			SpeedSum += L.MeanSpeedKmh;
+		}
+	}
+	int32 OffTracks = 0, Flips = 0;
+	for (const FCarState& S : States)
+	{
+		OffTracks += S.OffTracks;
+		Flips += S.Flips;
+	}
+
+	const int32 N = Times.Num();
+	float Best = 0.0f, Mean = 0.0f, Std = 0.0f;
+	if (N > 0)
+	{
+		Times.Sort();
+		Best = Times[0];
+		for (float T : Times) { Mean += T; }
+		Mean /= N;
+		for (float T : Times) { Std += FMath::Square(T - Mean); }
+		Std = FMath::Sqrt(Std / N);
+	}
+	const float SimMinutes = static_cast<float>(GetWorld()->GetTimeSeconds() - StartTime) / 60.0f;
+
+	UE_LOG(LogDrivingRL, Display,
+		TEXT("Eval '%s' (%s) finished: %s. Flying laps %d | best %.2f s | mean %.2f s | std %.2f s | mean dev %.0f cm | max dev %.0f cm | mean speed %.1f km/h | steer change %.3f | off-tracks %d | flips %d | %.1f sim min | %s"),
+		*RunLabel, *DriverName, Reason, N, Best, Mean, Std,
+		N ? DevSum / N : 0.0, DevMax, N ? SpeedSum / N : 0.0, N ? SteerSum / N : 0.0, OffTracks, Flips, SimMinutes, *LapFile);
+
+	// One row per run, for comparing runs.
+	const FString SummaryFile = Dir / TEXT("summary.csv");
+	FString Row;
+	if (!FPaths::FileExists(SummaryFile))
+	{
+		Row += TEXT("time,run,driver,cars,flying_laps,best_s,mean_s,std_s,mean_dev_cm,max_dev_cm,mean_speed_kmh,steer_change,off_tracks,flips,sim_min\n");
+	}
+	Row += FString::Printf(TEXT("%s,%s,%s,%d,%d,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.4f,%d,%d,%.1f\n"),
+		*Stamp, *RunLabel, *DriverName, Cars.Num(), N, Best, Mean, Std,
+		N ? DevSum / N : 0.0, DevMax, N ? SpeedSum / N : 0.0, N ? SteerSum / N : 0.0, OffTracks, Flips, SimMinutes);
+	FFileHelper::SaveStringToFile(Row, *SummaryFile, FFileHelper::EEncodingOptions::AutoDetect, &IFileManager::Get(), FILEWRITE_Append);
+
+	if (bQuitWhenDone)
+	{
+		UKismetSystemLibrary::QuitGame(GetWorld(), GetWorld()->GetFirstPlayerController(), EQuitPreference::Quit, false);
+	}
+}
+
+void ADrivingEvalManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (bRunning)
+	{
+		Finish(TEXT("stopped by user"));
+	}
+
+	if (bChangedTimeStep)
+	{
+		FApp::SetUseFixedTimeStep(bPrevUseFixedTimeStep);
+		FApp::SetFixedDeltaTime(PrevFixedDeltaTime);
+		if (UPhysicsSettings* Physics = UPhysicsSettings::Get())
+		{
+			Physics->MaxPhysicsDeltaTime = PrevMaxPhysicsDeltaTime;
+		}
+		bChangedTimeStep = false;
+	}
+
+	Super::EndPlay(EndPlayReason);
+}
+
+void ADrivingEvalManager::ViewFirstCar()
+{
+	if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
+	{
+		if (Cars.Num() > 0 && Cars[0])
+		{
+			PC->SetViewTargetWithBlend(Cars[0]);
+		}
+	}
+}
