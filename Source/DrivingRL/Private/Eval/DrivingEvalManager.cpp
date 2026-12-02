@@ -17,6 +17,7 @@
 #include "Misc/Paths.h"
 #include "PhysicsEngine/PhysicsSettings.h"
 #include "TimerManager.h"
+#include "UObject/ConstructorHelpers.h"
 
 ADrivingEvalManager::ADrivingEvalManager()
 {
@@ -25,11 +26,25 @@ ADrivingEvalManager::ADrivingEvalManager()
 
 	CarClass = ADrivingPawn::StaticClass();
 	AgentManager = CreateDefaultSubobject<ULearningAgentsManager>(TEXT("LearningAgentsManager"));
+
+	// Default to the stage A networks (experiments #2); override for other policies.
+	static ConstructorHelpers::FObjectFinder<ULearningAgentsNeuralNetwork> EncoderFinder(TEXT("/Game/Learning/DA_DrivingEncoder.DA_DrivingEncoder"));
+	static ConstructorHelpers::FObjectFinder<ULearningAgentsNeuralNetwork> PolicyFinder(TEXT("/Game/Learning/DA_DrivingPolicy.DA_DrivingPolicy"));
+	static ConstructorHelpers::FObjectFinder<ULearningAgentsNeuralNetwork> DecoderFinder(TEXT("/Game/Learning/DA_DrivingDecoder.DA_DrivingDecoder"));
+	EncoderNetwork = EncoderFinder.Object;
+	PolicyNetwork = PolicyFinder.Object;
+	DecoderNetwork = DecoderFinder.Object;
 }
 
 void ADrivingEvalManager::BeginPlay()
 {
 	Super::BeginPlay();
+
+	if (!bRunOnPlay)
+	{
+		SetActorTickEnabled(false);
+		return;
+	}
 
 	if (!Track)
 	{
@@ -109,6 +124,7 @@ void ADrivingEvalManager::BeginPlay()
 		Car->AddTickPrerequisiteActor(this);
 		Cars.Add(Car);
 		States.AddDefaulted();
+		LastRespawnTime.Add(GetWorld()->GetTimeSeconds());
 		StartLap(Cars.Num() - 1, false);
 
 		if (Driver == EEvalDriver::Policy)
@@ -118,11 +134,12 @@ void ADrivingEvalManager::BeginPlay()
 	}
 
 	StartTime = GetWorld()->GetTimeSeconds();
+	LastProgressLog = StartTime;
 	bRunning = true;
 
-	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s': %s driver, %d cars x %d flying laps, track %.0f m"),
+	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s': %s driver, %d cars x %d flying laps, track %.0f m, max eval time %.0f s sim, off-track %.0f cm, cross-track gain %.3f"),
 		*RunLabel, Driver == EEvalDriver::Policy ? TEXT("POLICY") : TEXT("BASELINE"),
-		Cars.Num(), LapsPerCar, Length / 100.0f);
+		Cars.Num(), LapsPerCar, Length / 100.0f, MaxEvalTimeSeconds, OffTrackDistance, BaselineController.CrossTrackGain);
 
 	if (bViewFirstCar && Cars.Num() > 0)
 	{
@@ -177,6 +194,26 @@ void ADrivingEvalManager::Tick(float DeltaSeconds)
 
 		if (bFlipped || Deviation > OffTrackDistance)
 		{
+			{
+				const float D = Track->GetClosestDistance(Location);
+				const FVector Closest = Track->GetLocationAtDistance(D);
+				FOffTrackEvent& E = OffTrackEvents.AddDefaulted_GetRef();
+				E.Time = Now - StartTime;
+				E.Car = i;
+				E.TrackPos = D / 100.0f;
+				E.Dev3D = Deviation;
+				E.Dev2D = static_cast<float>(FVector::Dist2D(Location, Closest));
+				E.DevZ = static_cast<float>(Location.Z - Closest.Z);
+				E.SpeedKmh = Car->GetForwardSpeed() * 0.036f;
+				E.bFlip = bFlipped;
+				E.SinceRespawn = static_cast<float>(Now - LastRespawnTime[i]);
+				LastRespawnTime[i] = Now;
+				if (OffTrackEvents.Num() <= 20)
+				{
+					UE_LOG(LogDrivingRL, Warning, TEXT("Eval off-track: car %d at %.0f m, dev %.0f cm (horizontal %.0f, vertical %.0f), %.0f km/h, %.1f s after respawn%s"),
+						i, E.TrackPos, E.Dev3D, E.Dev2D, E.DevZ, E.SpeedKmh, E.SinceRespawn, bFlipped ? TEXT(", FLIPPED") : TEXT(""));
+				}
+			}
 			bFlipped ? ++S.Flips : ++S.OffTracks;
 			// Respawn on the centre line where it left; the interrupted lap is discarded.
 			Car->ResetToTransform(TransformOnCentreLine(Track->GetClosestDistance(Location)));
@@ -218,11 +255,27 @@ void ADrivingEvalManager::Tick(float DeltaSeconds)
 		bAllDone &= (S.FlyingLaps >= LapsPerCar);
 	}
 
+	// Progress every 60 s of sim time.
+	if (Now - LastProgressLog >= 60.0)
+	{
+		LastProgressLog = Now;
+		int32 Flying = 0, Done = 0, OffTracks = 0, Flips = 0;
+		for (const FCarState& S : States)
+		{
+			Flying += S.FlyingLaps;
+			Done += S.FlyingLaps >= LapsPerCar ? 1 : 0;
+			OffTracks += S.OffTracks;
+			Flips += S.Flips;
+		}
+		UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s' progress: %.0f s sim, %d/%d cars done, %d flying laps, %d off-tracks, %d flips"),
+			*RunLabel, Now - StartTime, Done, Cars.Num(), Flying, OffTracks, Flips);
+	}
+
 	if (bAllDone)
 	{
 		Finish(TEXT("all laps done"));
 	}
-	else if (Now - StartTime > MaxEvalTime)
+	else if (Now - StartTime > MaxEvalTimeSeconds)
 	{
 		Finish(TEXT("time limit"));
 	}
@@ -272,6 +325,37 @@ void ADrivingEvalManager::Finish(const TCHAR* Reason)
 	}
 	const FString LapFile = Dir / FString::Printf(TEXT("%s_%s.csv"), *RunLabel, *Stamp);
 	FFileHelper::SaveStringToFile(Csv, *LapFile);
+
+	// Off-track events + where they happen (20 m buckets along the track).
+	if (OffTrackEvents.Num() > 0)
+	{
+		FString Ev = TEXT("time_s,car,track_pos_m,dev3d_cm,dev2d_cm,devz_cm,speed_kmh,flip,since_respawn_s\n");
+		TMap<int32, int32> Buckets;
+		double SumZ = 0.0, SumSince = 0.0;
+		for (const FOffTrackEvent& E : OffTrackEvents)
+		{
+			Ev += FString::Printf(TEXT("%.1f,%d,%.1f,%.0f,%.0f,%.0f,%.1f,%d,%.1f\n"),
+				E.Time, E.Car, E.TrackPos, E.Dev3D, E.Dev2D, E.DevZ, E.SpeedKmh, E.bFlip ? 1 : 0, E.SinceRespawn);
+			Buckets.FindOrAdd(FMath::FloorToInt(E.TrackPos / 20.0f) * 20)++;
+			SumZ += FMath::Abs(E.DevZ);
+			SumSince += E.SinceRespawn;
+		}
+		FFileHelper::SaveStringToFile(Ev, *(Dir / FString::Printf(TEXT("%s_%s_offtracks.csv"), *RunLabel, *Stamp)));
+
+		Buckets.ValueSort([](int32 A, int32 B) { return A > B; });
+		FString Top;
+		int32 Shown = 0;
+		for (const TPair<int32, int32>& B : Buckets)
+		{
+			Top += FString::Printf(TEXT("%s%d-%d m: %d"), Shown ? TEXT(", ") : TEXT(""), B.Key, B.Key + 20, B.Value);
+			if (++Shown == 5)
+			{
+				break;
+			}
+		}
+		UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s' off-track hotspots (top 5 of %d events): %s | mean |vertical dev| %.0f cm | mean time since respawn %.1f s"),
+			*RunLabel, OffTrackEvents.Num(), *Top, SumZ / OffTrackEvents.Num(), SumSince / OffTrackEvents.Num());
+	}
 
 	// Summary over flying laps.
 	TArray<float> Times;

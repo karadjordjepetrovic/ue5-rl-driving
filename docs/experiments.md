@@ -2,6 +2,56 @@
 
 One entry per run. Newest first.
 
+## #6 — Stage A trained on the Time Trial track (2026-12-02)
+
+- **Training:** `ADrivingTrainingManager` in `Lvl_EvalTimetrial`, stage A observations, networks `DA_DrivingTT_{Encoder,Policy,Decoder,Critic}`, 32 agents, all settings as #2 (+ flip termination)
+- **Duration:** ~3 h 45 min wall clock, ~7700 iterations, ~12,100 s sim time
+- **Training curve:** avg return 218 (iter 3840) → 236 (5888) → 243 (6912) → plateau 241–244 for the last ~40 min; avg episode length ~385–435 / 512; terminations down to ~4–5 per min across 32 cars (572 flips in total)
+
+**Evaluation** (harness as #5, Max Eval Time 400 s, finished: all laps done):
+
+| Driver | Flying laps | Best | Mean | Std | Mean dev | Max dev | Mean speed | Steer change | Off-tracks |
+|---|---|---|---|---|---|---|---|---|---|
+| Baseline v3 (#5) | 32 | 57.80 s | 57.93 s | 0.08 s | 181 cm | 693 cm | 58.7 km/h | 0.024 | 0 |
+| Stage A, trained here | 40 | **37.20 s** | **37.29 s** | 0.07 s | 286 cm | 699 cm | 91.0 km/h | 0.097 | **0** |
+
+Findings:
+- Trained on the track, stage A laps a real circuit cleanly and is **35% faster** than the baseline.
+- Larger centre-line deviation = racing line (cuts corners), still always < 7 m.
+- Steering is ~4x more active than the baseline: worth watching for smoothness in later work.
+- Contrast with #4: the same observations fail completely on a track the policy never trained on. Stage A learns *a track*, not *driving*.
+- Open question for stage B: does look-ahead make it faster still, or learn faster?
+
+## #5 — Baseline v3 on the Time Trial track (2026-12-02)
+
+- **Baseline v3:** pure pursuit + cross-track gain 0.08 + corner scan max(30 m, 2.5 s at current speed)
+- **Track / harness:** as #4, Max Eval Time 300 s (stopped by time limit)
+
+| Flying laps | Best | Mean | Std | Mean dev | Max dev | Mean speed | Steer change | Off-tracks |
+|---|---|---|---|---|---|---|---|---|
+| 32 | 57.80 s | 57.93 s | 0.08 s | 181 cm | 693 cm | 58.7 km/h | 0.024 | 0 |
+
+- First driver to lap the Time Trial track cleanly: the reference for in-distribution training there.
+- Baseline on the circle must be re-run with v3 settings before comparing to #3.
+
+## #4 — Held-out track: Time Trial circuit (2026-12-02)
+
+- **Track:** `Lvl_EvalTimetrial`, spline copied from the landscape road (`LandscapeSplineActor_0`): 914 m closed loop, road ~21.6 m wide, includes a dirt section closing the loop
+- **Harness:** as #3 (8 cars, 5 flying laps, 8 m off-track rule); runs stopped by hand (Max Eval Time field was converting 300 to 300 *minutes* — fixed, now `MaxEvalTimeSeconds`)
+
+| Driver | Sim time | Flying laps | Off-tracks | Pattern |
+|---|---|---|---|---|
+| Baseline v1 (#1, no cross-track) | 6.9 min | 0 | 377 (~55/min) | drifts outwards everywhere, 3–16 s after respawn, horizontal 8.0–8.5 m |
+| Baseline v2 (cross-track gain 0.08) | 11.6 min | 0 | 100 (~9/min) | **one** spot: 180–200 m, entered at ~91 km/h, ~54 s (≈ a full lap) after respawn |
+| Stage A policy (#2) | 38.6 min | 0 | 1911 (~50/min) | everywhere, ~3 s / ~20 m after every respawn, no flips |
+
+Findings:
+- Height is not an issue (vertical offsets mostly 20–80 cm).
+- Baseline v1 drift is a controller flaw (pure pursuit has no lateral-error correction; Chaos reduces wheel angle at speed). The cross-track term fixed it almost completely.
+- Baseline v2 fails only at the corner at ~185 m: its corner scan (30 m) is ~1.2 s at 91 km/h — too short to brake. Fix: scan distance now also scales with speed (`CornerPreviewSeconds` = 2.5 s).
+- **Stage A does not generalize at all.** Trained only on a constant-radius circle, it learned "hold this steering", which drives straight off any other road shape within ~20 m. Expected from its observations (no look-ahead) and its training data (one curvature).
+- Implication: a held-out test is only meaningful once training covers varied track shapes → random-track training moves up (Phase 4 item 3 → now).
+
 ## #3 — Eval harness: baseline vs stage A (2026-12-02)
 
 - **Harness:** `ADrivingEvalManager`, 8 cars evenly spaced on the centre line, fixed 60 Hz, 10 Hz decisions, 5 flying laps per car, no exploration noise

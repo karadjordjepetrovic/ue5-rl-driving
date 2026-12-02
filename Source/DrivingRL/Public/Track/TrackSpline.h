@@ -65,6 +65,34 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Track|Make Circle", meta = (ClampMin = 4, ClampMax = 128))
 	int32 CirclePoints = 16;
 
+	// --- Editor helper: copy the centre line from another actor's spline (e.g. the Time Trial BP_SplineMesh road).
+
+	/**
+	 * Replace all spline points with SourceActor's centre line (world space).
+	 * Works with a normal spline component, or a landscape spline (LandscapeSplineActor / Landscape roads).
+	 */
+	UFUNCTION(CallInEditor, Category = "Track|Copy From Actor")
+	void CopyFromActor();
+
+	UPROPERTY(EditAnywhere, Category = "Track|Copy From Actor")
+	TObjectPtr<AActor> SourceActor;
+
+	/** If the source spline is open, close it when its ends are at most this far apart. */
+	UPROPERTY(EditAnywhere, Category = "Track|Copy From Actor", meta = (Units = "cm"))
+	float CloseGapTolerance = 1000.0f;
+
+	/** Landscape splines only: spacing of the copied centre-line points. */
+	UPROPERTY(EditAnywhere, Category = "Track|Copy From Actor", meta = (Units = "cm", ClampMin = 100))
+	float LandscapePointSpacing = 500.0f;
+
+private:
+	bool CopyFromLandscapeSpline(AActor* Actor);
+	static class ULandscapeSplinesComponent* FindLandscapeSplines(AActor* Actor);
+	static bool BuildLandscapeCentreLine(const class ULandscapeSplinesComponent* Splines, TArray<FVector>& OutCentre,
+		int32& OutChained, bool& bOutClosed, float& OutWidthAvg, float& OutWidthMin);
+
+public:
+
 	/** Height above the ground for each point after snapping. */
 	UPROPERTY(EditAnywhere, Category = "Track|Make Circle", meta = (Units = "cm"))
 	float CircleGroundOffset = 0.0f;

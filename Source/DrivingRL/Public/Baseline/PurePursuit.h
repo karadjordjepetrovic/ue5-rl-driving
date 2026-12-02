@@ -29,9 +29,21 @@ struct DRIVINGRL_API FPurePursuitSettings
 	UPROPERTY(EditAnywhere, Category = "Steering")
 	float SteerGain = 1.0f;
 
-	/** How far ahead to scan for corners when choosing a target speed. */
+	/**
+	 * Extra steering input per metre of sideways offset from the centre line (Stanley-style correction).
+	 * Pure pursuit alone drifts wide at speed because Chaos reduces the wheel angle; this pulls the car back.
+	 * 0 = original controller (experiments #1).
+	 */
+	UPROPERTY(EditAnywhere, Category = "Steering")
+	float CrossTrackGain = 0.08f;
+
+	/** Minimum distance ahead to scan for corners when choosing a target speed. */
 	UPROPERTY(EditAnywhere, Category = "Speed", meta = (Units = "cm"))
 	float CornerPreview = 3000.0f;
+
+	/** The scan also reaches this many seconds ahead at the current speed (time to brake). 0 = fixed CornerPreview only (experiments #1). */
+	UPROPERTY(EditAnywhere, Category = "Speed")
+	float CornerPreviewSeconds = 2.5f;
 
 	/** Heading change within the preview at which the car is at MinSpeed. */
 	UPROPERTY(EditAnywhere, Category = "Speed", meta = (Units = "deg"))

@@ -43,6 +43,10 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaSeconds) override;
 
+	/** Untick to keep this actor in the level without running (e.g. while training here). */
+	UPROPERTY(EditAnywhere, Category = "Eval")
+	bool bRunOnPlay = true;
+
 	UPROPERTY(EditAnywhere, Category = "Eval")
 	EEvalDriver Driver = EEvalDriver::Policy;
 
@@ -64,9 +68,9 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Eval", meta = (ClampMin = 1))
 	int32 LapsPerCar = 5;
 
-	/** Stop even if not all laps are done (sim seconds). */
-	UPROPERTY(EditAnywhere, Category = "Eval", meta = (Units = "s"))
-	float MaxEvalTime = 600.0f;
+	/** Stop even if not all laps are done. Plain SECONDS of simulated time (no unit widget: it was converting 300 to 300 min). */
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (ClampMin = 10))
+	float MaxEvalTimeSeconds = 600.0f;
 
 	UPROPERTY(EditAnywhere, Category = "Eval", meta = (Units = "s"))
 	float DecisionInterval = 0.1f;
@@ -156,9 +160,25 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<ADrivingPawn>> Cars;
 
+	struct FOffTrackEvent
+	{
+		double Time = 0.0;
+		int32 Car = 0;
+		float TrackPos = 0.0f;  // metres along the spline
+		float Dev3D = 0.0f;     // cm
+		float Dev2D = 0.0f;     // cm, horizontal only
+		float DevZ = 0.0f;      // cm, car minus spline height
+		float SpeedKmh = 0.0f;
+		bool bFlip = false;
+		float SinceRespawn = 0.0f; // s
+	};
+
 	TArray<FCarState> States;
 	TArray<FLapRecord> Laps;
+	TArray<FOffTrackEvent> OffTrackEvents;
+	TArray<double> LastRespawnTime;
 	double StartTime = 0.0;
+	double LastProgressLog = 0.0;
 	bool bRunning = false;
 
 	// Restored in EndPlay

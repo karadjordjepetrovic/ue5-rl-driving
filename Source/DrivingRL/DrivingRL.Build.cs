@@ -13,6 +13,7 @@ public class DrivingRL : ModuleRules
 			"Engine",
 			"ChaosVehicles",
 			"PhysicsCore",
+			"Landscape",
 			// Learning Agents (names checked against the 5.8 plugin)
 			"Learning",
 			"LearningTraining",

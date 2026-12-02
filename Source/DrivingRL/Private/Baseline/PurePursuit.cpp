@@ -18,15 +18,20 @@ FDriveCommand PurePursuit::Compute(const ADrivingPawn& Car, const ATrackSpline& 
 	const float Alpha = FMath::Atan2(Local.Y, Local.X); // > 0: target is to the right
 	const float WheelAngle = FMath::Atan(2.0f * Car.GetWheelBase() * FMath::Sin(Alpha) / Lookahead);
 
-	Cmd.Steer = FMath::Clamp(S.SteerGain * WheelAngle / FMath::DegreesToRadians(S.MaxSteerAngle), -1.0f, 1.0f);
+	// Cross-track correction: closest centre-line point in the car frame; Y > 0 means the line is to the right.
+	const FVector ClosestLocal = CarTransform.InverseTransformPosition(Track.GetLocationAtDistance(ClosestDistance));
+	const float CrossTrack = S.CrossTrackGain * static_cast<float>(ClosestLocal.Y) / 100.0f;
+
+	Cmd.Steer = FMath::Clamp(S.SteerGain * WheelAngle / FMath::DegreesToRadians(S.MaxSteerAngle) + CrossTrack, -1.0f, 1.0f);
 
 	// --- Speed: slow down for the sharpest heading change in the preview window.
 	const FVector HeadingNow = Track.GetDirectionAtDistance(ClosestDistance);
 	float MaxTurn = 0.0f;
-	constexpr int32 PreviewSamples = 6;
+	const float Preview = FMath::Max(S.CornerPreview, FMath::Abs(Speed) * S.CornerPreviewSeconds);
+	constexpr int32 PreviewSamples = 8;
 	for (int32 i = 1; i <= PreviewSamples; ++i)
 	{
-		const FVector Heading = Track.GetDirectionAtDistance(ClosestDistance + S.CornerPreview * i / PreviewSamples);
+		const FVector Heading = Track.GetDirectionAtDistance(ClosestDistance + Preview * i / PreviewSamples);
 		const float Turn = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(HeadingNow, Heading), -1.0f, 1.0f)));
 		MaxTurn = FMath::Max(MaxTurn, Turn);
 	}
