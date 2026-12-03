@@ -2,6 +2,13 @@
 
 One entry per run. Newest first.
 
+## #10 — Baseline v3 repeat with seeded starts (2026-12-03)
+
+- Run label `baseline_v3_circle`, but it ran on the **Time Trial** track (914 m), not the circle — so it is a robustness repeat of #5 with Start Seed 3.
+- Result: 32 flying laps, best 57.70 s, mean 57.88 s, std 0.10 s, mean dev 181 cm, 0 off-tracks (#5, seed 0: 57.80 / 57.93 s).
+- The baseline is as consistent as the policies across start conditions.
+- Still open (optional): baseline v3 on the circle, to refresh #3.
+
 ## #9 — Ablations: memory and look-ahead horizon (2026-12-03)
 
 - **Track / harness:** Time Trial, Start Seed 3 for all rows (same starts), Max Eval Time 400 s
