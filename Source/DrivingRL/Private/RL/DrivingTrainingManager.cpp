@@ -65,6 +65,7 @@ void ADrivingTrainingManager::BeginPlay()
 	Interactor = NewObject<UDrivingInteractor>(AgentManager, TEXT("DrivingInteractor"));
 	Interactor->Track = Track;
 	Interactor->bUseLookahead = bUseLookahead;
+	Interactor->SetLookahead(LookaheadHorizon, LookaheadSpacing);
 	Interactor->SetupInteractor(ManagerRef);
 	ULearningAgentsInteractor* InteractorRef = Interactor;
 
@@ -138,9 +139,12 @@ void ADrivingTrainingManager::BeginPlay()
 		AgentManager->AddAgent(Car);
 	}
 
-	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations, track %.0f m"),
+	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations (%d look-ahead samples to %.0f m), memory %s, track %.0f m"),
 		Mode == EDrivingMode::Train ? TEXT("TRAIN") : TEXT("INFER"),
-		Cars.Num(), bUseLookahead ? TEXT("B (look-ahead)") : TEXT("A (tutorial)"), Track->GetLength() / 100.0f);
+		Cars.Num(), bUseLookahead ? TEXT("B (look-ahead)") : TEXT("A (tutorial)"),
+		bUseLookahead ? Interactor->LookaheadDistances.Num() : 0, bUseLookahead ? LookaheadHorizon / 100.0f : 0.0f,
+		PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? TEXT("OFF") : TEXT("on"),
+		Track->GetLength() / 100.0f);
 
 	if (bViewFirstCar && Cars.Num() > 0)
 	{

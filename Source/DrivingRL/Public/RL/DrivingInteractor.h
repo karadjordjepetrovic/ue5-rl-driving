@@ -33,6 +33,17 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Observations")
 	TArray<float> LookaheadDistances = { 0.0f, 500.0f, 1000.0f, 1500.0f, 2000.0f, 2500.0f, 3000.0f };
 
+	/** Fill LookaheadDistances with 0, Spacing, 2*Spacing ... Horizon (cm). */
+	void SetLookahead(float Horizon, float Spacing)
+	{
+		LookaheadDistances.Reset();
+		const int32 Num = FMath::Max(1, FMath::FloorToInt(Horizon / FMath::Max(Spacing, 1.0f) + 0.5f)) + 1;
+		for (int32 i = 0; i < Num; ++i)
+		{
+			LookaheadDistances.Add(i * Spacing);
+		}
+	}
+
 	/** Manual normalization: observation / scale. 5.5 tutorial defaults. */
 	UPROPERTY(EditAnywhere, Category = "Observations", meta = (Units = "cm"))
 	float LocationScale = 100.0f;

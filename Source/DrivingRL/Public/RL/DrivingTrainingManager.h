@@ -78,6 +78,14 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Driving|Observations")
 	bool bUseLookahead = false;
 
+	/** Stage B: how far ahead the samples reach, in cm (tutorial 3000 = 30 m). Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations", meta = (EditCondition = "bUseLookahead", ClampMin = 500))
+	float LookaheadHorizon = 3000.0f;
+
+	/** Stage B: distance between samples, in cm (tutorial 500 = 5 m). Samples = horizon / spacing + 1. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations", meta = (EditCondition = "bUseLookahead", ClampMin = 100))
+	float LookaheadSpacing = 500.0f;
+
 	// --- Networks. Assign data assets (Misc > Data Asset > LearningAgentsNeuralNetwork) to keep weights.
 
 	UPROPERTY(EditAnywhere, Category = "Driving|Networks")

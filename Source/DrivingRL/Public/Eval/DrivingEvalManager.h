@@ -64,6 +64,20 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Eval", meta = (ClampMin = 1, ClampMax = 64))
 	int32 NumCars = 8;
 
+	/**
+	 * 0 = cars exactly evenly spaced on the centre line (same start every run).
+	 * > 0 = the whole grid is shifted along the track by a random amount, and each car gets a small
+	 * random sideways offset (+-StartLateralJitter) and heading (+-StartYawJitter). Same seed = same starts.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (ClampMin = 0))
+	int32 StartSeed = 0;
+
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (Units = "cm", ClampMin = 0))
+	float StartLateralJitter = 200.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Eval", meta = (Units = "deg", ClampMin = 0))
+	float StartYawJitter = 5.0f;
+
 	/** Flying laps (not the first lap, not after a respawn) each car must complete. */
 	UPROPERTY(EditAnywhere, Category = "Eval", meta = (ClampMin = 1))
 	int32 LapsPerCar = 5;
@@ -101,6 +115,13 @@ protected:
 
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
 	bool bUseLookahead = false;
+
+	/** Must match training (cm). */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUseLookahead", ClampMin = 500))
+	float LookaheadHorizon = 3000.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUseLookahead", ClampMin = 100))
+	float LookaheadSpacing = 500.0f;
 
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
 	TObjectPtr<ULearningAgentsNeuralNetwork> EncoderNetwork;

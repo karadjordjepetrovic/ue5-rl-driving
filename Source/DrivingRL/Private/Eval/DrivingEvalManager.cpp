@@ -93,6 +93,7 @@ void ADrivingEvalManager::BeginPlay()
 		Interactor = NewObject<UDrivingInteractor>(AgentManager, TEXT("EvalInteractor"));
 		Interactor->Track = Track;
 		Interactor->bUseLookahead = bUseLookahead;
+		Interactor->SetLookahead(LookaheadHorizon, LookaheadSpacing);
 		Interactor->SetupInteractor(ManagerRef);
 		ULearningAgentsInteractor* InteractorRef = Interactor;
 
@@ -114,9 +115,18 @@ void ADrivingEvalManager::BeginPlay()
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
 	const float Length = Track->GetLength();
+	FRandomStream StartRng(StartSeed);
+	const float GridShift = StartSeed > 0 ? StartRng.FRand() * Length : 0.0f;
 	for (int32 i = 0; i < NumCars; ++i)
 	{
-		ADrivingPawn* Car = GetWorld()->SpawnActor<ADrivingPawn>(CarClass, TransformOnCentreLine(Length * i / NumCars), Params);
+		FTransform Start = TransformOnCentreLine(GridShift + Length * i / NumCars);
+		if (StartSeed > 0)
+		{
+			const FVector Right = Start.GetRotation().GetRightVector();
+			Start.AddToTranslation(Right * (StartRng.FRand() * 2.0f - 1.0f) * StartLateralJitter);
+			Start.ConcatenateRotation(FRotator(0.0f, (StartRng.FRand() * 2.0f - 1.0f) * StartYawJitter, 0.0f).Quaternion());
+		}
+		ADrivingPawn* Car = GetWorld()->SpawnActor<ADrivingPawn>(CarClass, Start, Params);
 		if (!Car)
 		{
 			continue;
@@ -137,9 +147,11 @@ void ADrivingEvalManager::BeginPlay()
 	LastProgressLog = StartTime;
 	bRunning = true;
 
-	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s': %s driver, %d cars x %d flying laps, track %.0f m, max eval time %.0f s sim, off-track %.0f cm, cross-track gain %.3f"),
+	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s': %s driver, %d cars x %d flying laps, track %.0f m, max eval time %.0f s sim, off-track %.0f cm, cross-track gain %.3f, start seed %d, look-ahead %s %d samples to %.0f m, memory %s"),
 		*RunLabel, Driver == EEvalDriver::Policy ? TEXT("POLICY") : TEXT("BASELINE"),
-		Cars.Num(), LapsPerCar, Length / 100.0f, MaxEvalTimeSeconds, OffTrackDistance, BaselineController.CrossTrackGain);
+		Cars.Num(), LapsPerCar, Length / 100.0f, MaxEvalTimeSeconds, OffTrackDistance, BaselineController.CrossTrackGain, StartSeed,
+		bUseLookahead ? TEXT("on") : TEXT("off"), Interactor ? Interactor->LookaheadDistances.Num() : 0, bUseLookahead ? LookaheadHorizon / 100.0f : 0.0f,
+		PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? TEXT("OFF") : TEXT("on"));
 
 	if (bViewFirstCar && Cars.Num() > 0)
 	{

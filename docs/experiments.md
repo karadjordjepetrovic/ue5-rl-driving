@@ -2,6 +2,26 @@
 
 One entry per run. Newest first.
 
+## #7 — Stage B trained on the Time Trial track (2026-12-02)
+
+- **Training:** as #6 but stage B observations (7 look-ahead samples, 0–30 m every 5 m + velocity = 45 inputs), networks `DA_DrivingTTB_*`
+- **Training curve:** avg return 115 at iter 768 (stage A: 22) → 228 (1152) → 268 (1536) → 292 (2304) → plateau 292–298 at ~iter 2300, **~70 min** (stage A: ~3.3 h, plateau 241–244)
+- **Training terminations:** ~14/min across 32 cars at the end (stage A: 4–5/min) — drives closer to the limit while exploring
+
+**Evaluation** (Max Eval Time 400 s, finished: all laps done):
+
+| Driver | Flying laps | Best | Mean | Std | Mean dev | Max dev | Mean speed | Steer change | Off-tracks |
+|---|---|---|---|---|---|---|---|---|---|
+| Baseline v3 (#5) | 32 | 57.80 s | 57.93 s | 0.08 s | 181 cm | 693 cm | 58.7 km/h | 0.024 | 0 |
+| Stage A (#6) | 40 | 37.20 s | 37.29 s | 0.07 s | 286 cm | 699 cm | 91.0 km/h | 0.097 | 0 |
+| **Stage B** | 47 | **30.10 s** | **30.93 s** | 0.32 s | 426 cm | 745 cm | 98.4 km/h | **0.052** | 6 |
+
+Findings:
+- Look-ahead makes the policy **19% faster than stage A** and 48% faster than the baseline, learns **~3x faster**, and steers **~2x more smoothly** than stage A.
+- Its larger deviation (4.3 m mean) = a wider racing line: it uses the road width, consistent with cutting corners (lap faster than speed × spline length implies).
+- Cost: 6 off-tracks in 3.8 sim min, spread over 5 different places, ~30 s after respawn, and more lap-to-lap spread (0.32 s vs 0.07 s). It drives at the edge of the 8 m rule.
+- Open: are the 6 off-tracks consistent or chance (repeat runs); what does B need — memory? horizon length? (ablations).
+
 ## #6 — Stage A trained on the Time Trial track (2026-12-02)
 
 - **Training:** `ADrivingTrainingManager` in `Lvl_EvalTimetrial`, stage A observations, networks `DA_DrivingTT_{Encoder,Policy,Decoder,Critic}`, 32 agents, all settings as #2 (+ flip termination)
