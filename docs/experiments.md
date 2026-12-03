@@ -2,6 +2,46 @@
 
 One entry per run. Newest first.
 
+## #9 — Ablations: memory and look-ahead horizon (2026-12-03)
+
+- **Track / harness:** Time Trial, Start Seed 3 for all rows (same starts), Max Eval Time 400 s
+- **Training:** as #7 (32 agents, Time Trial), only the listed change. Note: the 60 m run was trained with memory **off** (carried over from the no-memory run), so B-nomem vs B60 differ only in horizon.
+
+| Policy | Look-ahead | Memory | Inputs | Training plateau | Best | Mean | Std | Mean dev | Speed | Steer change | Off-tracks |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Stage B (#7/#8 seed3) | 7 × 0–30 m | GRU 64 | 45 | ~292–298 @ ~70 min | 29.60 s | 30.91 s | 0.37 s | 428 cm | 98.4 km/h | 0.051 | 3 |
+| B-nomem | 7 × 0–30 m | none | 45 | ~280–288 @ ~90 min | 30.50 s | 30.89 s | 0.24 s | 388 cm | 101.8 km/h | 0.052 | 4 |
+| **B60** | 13 × 0–60 m | none | 81 | ~291–293 @ ~75 min | **29.30 s** | **29.52 s** | **0.08 s** | 341 cm | **104.7 km/h** | **0.044** | 3 (all in the first 8 s) |
+
+Findings:
+- **Memory is not needed once the car sees ahead:** B-nomem matches stage B on mean lap (30.89 vs 30.91 s) and off-tracks (4 vs 3). Training is a little slower and plateaus slightly lower, but evaluation is equal. The memoryless policy is simpler and fully state-free (same inputs → same outputs).
+- **A longer horizon helps clearly** (B-nomem → B60, single change): mean lap −1.37 s (4.4% faster), lap spread 3x smaller (0.24 → 0.08 s), smoothest steering of any learned policy, higher speed with less deviation (tighter line).
+- **The recurring 680–725 m off-track corner is gone** with 60 m look-ahead. B60's 3 off-tracks all happen 3–8 s after the very first standing start (245, 385, 568 m); none during flying laps.
+- At ~100 km/h, 30 m is ~1 s of look-ahead — too short to set up the fastest corners; 60 m (~2 s) is enough on this track.
+- Caveat: one start seed per ablation; differences in off-track counts (3 vs 4) are within the run-to-run range seen in #8, lap time and spread differences are not.
+
+**Current best policy: B60, no memory** (`DA_DrivingTTB60_*`).
+
+## #8 — Stage B repeatability and robustness (2026-12-03)
+
+- **Policy:** stage B from #7 (`DA_DrivingTTB_*`), Time Trial track, harness as #7
+- **Determinism:** Start Seed 0 (identical starts) run twice more. **Robustness:** Start Seed 1–3 (grid shifted to a random place on the track, each car ±2 m sideways, ±5° heading)
+
+| Run | Seed | Flying laps | Best | Mean | Std | Off-tracks | Off-track positions (m) |
+|---|---|---|---|---|---|---|---|
+| #7 (previous build) | 0 | 47 | 30.10 s | 30.93 s | 0.32 s | 6 | 120, 254, 381, 406, 503, 711 |
+| det2 | 0 | 47 | 30.00 s | 30.90 s | 0.42 s | 6 | 120, 254, 381, 406, 504, 711 |
+| det3 | 0 | 47 | 30.00 s | 30.90 s | 0.42 s | 6 | 120, 254, 381, 406, 504, 711 |
+| seed1 | 1 | 40 | 29.60 s | 30.85 s | 0.49 s | 4 | 381, 406, 504, 725 |
+| seed2 | 2 | 40 | 29.70 s | 30.88 s | 0.44 s | 2 | 682, 704 |
+| seed3 | 3 | 40 | 29.60 s | 30.91 s | 0.37 s | 3 | 243, 688, 718 |
+
+Findings:
+- **Deterministic:** det2 and det3 are identical in every number and every off-track position. #7 differs by ~0.1 s (built before the latest code changes) but has the same 6 off-track spots. Same build + same start = same result.
+- **Robust lap time:** mean 30.85–30.91 s across all start conditions (spread < 0.1 s).
+- **Off-tracks are real, not chance:** 2–6 per run, and they recur at the same corners — **~680–725 m in 5 of 6 runs**, ~380–410 m and ~504 m in 3 of 6. These are the corners where stage B pushes past the 8 m line.
+- With jittered starts, off-tracks tend to come ~3 s after a start/respawn: recovering from a misaligned standing start near a corner is a weakness.
+
 ## #7 — Stage B trained on the Time Trial track (2026-12-02)
 
 - **Training:** as #6 but stage B observations (7 look-ahead samples, 0–30 m every 5 m + velocity = 45 inputs), networks `DA_DrivingTTB_*`
