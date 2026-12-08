@@ -2,15 +2,51 @@
 
 #include "CoreMinimal.h"
 #include "LearningAgentsInteractor.h"
+#include "Sensors/RaySensorComponent.h"
 #include "DrivingInteractor.generated.h"
 
 class ATrackSpline;
+
+/**
+ * "Lane perception" observation, shaped like the output of a camera lane-detection system instead of map points:
+ * where we are in the lane, which way the road points relative to us, how far the road edges are,
+ * and the road curvature at a few distances ahead (up to Range, about what a camera sees).
+ * Computed from the track spline, i.e. perfect perception (noise can be added later).
+ */
+USTRUCT(BlueprintType)
+struct DRIVINGRL_API FLaneSensorSettings
+{
+	GENERATED_BODY()
+
+	/** How far ahead the road curvature is reported (camera lane range is typically 50-80 m). */
+	UPROPERTY(EditAnywhere, Category = "Lane", meta = (Units = "cm", ClampMin = 1000))
+	float Range = 5000.0f;
+
+	/** Distance between curvature readings: 0, Spacing, 2*Spacing ... Range. */
+	UPROPERTY(EditAnywhere, Category = "Lane", meta = (Units = "cm", ClampMin = 200))
+	float CurvatureSpacing = 1000.0f;
+
+	/** Half the road width (the Time Trial road is ~21.6 m wide). */
+	UPROPERTY(EditAnywhere, Category = "Lane", meta = (Units = "cm", ClampMin = 100))
+	float RoadHalfWidth = 1080.0f;
+
+	/** Curvature (1/m) is multiplied by this before going into the network (radius 20 m -> 2.5). */
+	UPROPERTY(EditAnywhere, Category = "Lane")
+	float CurvatureScale = 50.0f;
+
+	int32 GetNumCurvatures() const { return FMath::FloorToInt(Range / FMath::Max(CurvatureSpacing, 1.0f) + 0.5f) + 1; }
+
+	/** offset, sin/cos heading error, left edge, right edge, curvatures. */
+	int32 GetNumValues() const { return 5 + GetNumCurvatures(); }
+};
 
 /**
  * Observations and actions for the driving agents (Learning to Drive parity).
  *
  * Stage A (base tutorial):  Track { Location, Direction } at the closest spline point + Car velocity.
  * Stage B (look-ahead):     Track = StaticArray of { Location, Direction } at LookaheadDistances ahead.
+ * Lane sensor (optional):   Lane[5 + curvatures] replaces Track: lane offset, heading error, edge distances, curvature ahead.
+ * Ray sensor (optional):    Rays { Distance[N], IsCar[N], Closing[N] } from the car's URaySensorComponent.
  * Actions:                  Struct { Steering, ThrottleBrake }, both floats.
  *
  * All observations are expressed in the car's frame (egocentric).
@@ -50,6 +86,29 @@ public:
 
 	UPROPERTY(EditAnywhere, Category = "Observations", meta = (Units = "cm/s"))
 	float VelocityScale = 200.0f;
+
+	/** Replace the track samples (map) with the lane perception observation. Overrides bUseLookahead. */
+	UPROPERTY(EditAnywhere, Category = "Observations")
+	bool bUseLaneSensor = false;
+
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseLaneSensor"))
+	FLaneSensorSettings LaneSettings;
+
+	/** Add the LiDAR-style ray fan. Each car's sensor must use the same RaySettings (the managers copy them). */
+	UPROPERTY(EditAnywhere, Category = "Observations")
+	bool bUseRaySensor = false;
+
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseRaySensor"))
+	FRaySensorSettings RaySettings;
+
+	/** Diagnostics: is the sensor actually seeing cars? Reset by the manager after logging. */
+	int64 DiagRays = 0;
+	int64 DiagCarRays = 0;
+	int64 DiagScans = 0;
+	int64 DiagScansSeeingCarAhead = 0; // a car within 20 m in the forward +-15 degree rays
+
+	/** The lane observation values for a car (exposed for debugging). */
+	void ComputeLaneValues(const AActor& Car, TArray<float>& OutValues) const;
 
 	virtual void SpecifyAgentObservation_Implementation(FLearningAgentsObservationSchemaElement& OutObservationSchemaElement, ULearningAgentsObservationSchema* InObservationSchema) override;
 	virtual void GatherAgentObservation_Implementation(FLearningAgentsObservationObjectElement& OutObservationObjectElement, ULearningAgentsObservationObject* InObservationObject, const int32 AgentId) override;

@@ -2,6 +2,61 @@
 
 One entry per run. Newest first.
 
+## #13 — L5: lane sensor + parallel rays + doubled safety penalties (2026-12-08)
+
+- **Observations (56):** lane sensor (offset, heading sin/cos, left/right edge, curvature at 0–50 m every 10 m) + velocity + parallel rays (5 front 45 cm apart / 60 m, 3 left + 3 right / 5 m, 3 back / 10 m) × distance, is-car, closing speed. No track samples, no memory.
+- **Training:** from scratch, 16 agents, 4 traffic, random speed limits 70–160 km/h, safety penalties doubled. Return plateaued at ~190–200 after ~1.5 h; tailgating steps per 30 s rose from ~50 to ~750 — the agents converged on driving in convoys.
+- **Eval `L5_speeds`:** same test as #12 (24 cars, speeds spread 70–160 km/h, no traffic, 10 min).
+
+| Run | Flying laps | Best | Mean | Std | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty | Steer change |
+|---|---|---|---|---|---|---|---|---|---|
+| TTR v4 (#12) | 155 | 30.90 s | 34.94 s | 3.13 s | 201 + 11 flips | 1610 (835) | 4.53 | 329 / 293 (53%) | 0.047 |
+| **L5** | 170 | 32.60 s | 36.19 s | 3.16 s | 187 + 2 flips | 1011 (512) | **2.85** | 335 / 169 (**66%**) | 0.138 |
+
+Findings:
+- **Safer:** collisions per km −37% and a higher share of clean overtakes, with the same number of overtakes. The doubled penalties work.
+- **Slower and jerkier:** mean lap +1.3 s and steering changes 3x larger. Without the 60 m map samples the car sees less of the road (curvature to 50 m only, no positions or height), and it learned from scratch in fewer hours.
+- **Convoys:** the narrow front rays (±0.9 m) and 5 m side rays make pulling out blind, so following became the safe default.
+- Three changes at once: can't attribute the gains or losses to one of them yet.
+- Next: L5b — resume with front ray spacing 100 cm and a stronger tailgating penalty (−2, 1.5 s).
+
+## #12 — TTR v4: per-agent speed limits + tailgating penalty (2026-12-08)
+
+- **Training:** resumed from TTR v3; 16 agents with random top speed 70–160 km/h per episode, 4 traffic cars, tailgating (time gap < 1 s) penalty added. ~2.6 h.
+- **Eval `TTR_v4_speed`:** 24 policy cars, speed limits spread 70–160 km/h (~4 km/h apart), no traffic, collisions on, Start Seed 1, 10 min.
+
+| Run | Flying laps | Best | Mean | Std | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty |
+|---|---|---|---|---|---|---|---|---|
+| TTR v4, speeds spread | 155 | 30.90 s | 34.94 s | 3.13 s | 201 + 11 flips | 1610 (835) | 4.53 | 329 / 293 |
+
+Findings:
+- Much harder test than #11: 24 cars (38 m apart), small speed differences, so cars spend long stretches side by side or nose to tail. Only 53% of overtakes are clean; most off-tracks are cars knocked off in contact.
+- Training-log collisions stayed flat (~25–50 per 30 s) for the whole run: the reward still prefers speed over spacing.
+- No complete "before" run: TTR v3 with the same speed spread was stopped after 30 s (2.26 collisions/km at that point), so v3 vs v4 on this test is still open.
+- Next (v5): safety penalties doubled, parallel ray layout, lane sensor instead of track samples.
+
+## #11 — Phase 4 step 1: ray sensor, car collisions, traffic (2026-12-07/08)
+
+- **Track / harness:** Time Trial, Start Seed 1, 8 eval cars, car collisions on, 6 traffic cars (pure pursuit at 40–80% speed), Max Eval Time 600 s
+- **Observations:** B60 (13 × 0–60 m look-ahead, velocity, no memory) + ray fan (36 rays, 40 m: distance, is-car, closing speed) = 189 inputs
+- **Training:** TTR v1 from scratch (32 agents, 6 traffic, reward v1) → TTR v2 resumed with reward v2 → TTR v3 resumed with the overtake-detection fix, 2 s stuck-contact termination, 16 agents + 10 traffic (overnight)
+
+| Run | Driver | Best | Mean | Std | Flying laps | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty |
+|---|---|---|---|---|---|---|---|---|---|
+| "B60_traffic" | baseline v3 (wrong driver) | 57.90 s | 64.91 s | 4.51 s | 19 | 27 + 2 flips | 268 (217) | 4.77 | 0 / 105* |
+| TTR v1 | policy | 30.00 s | 31.39 s | 1.72 s | 52 | 2 | 83 (73) | 1.40 | 0 / 4* |
+| TTR v2 | policy | 30.10 s | 31.68 s | 1.93 s | 45 | 2 + 1 flip | 75 (56) | 1.40 | 0 / 15* |
+| **TTR v3** | policy | 30.60 s | 31.56 s | 1.87 s | 40 | **0** | **35 (30)** | **0.76** | **172 / 23** |
+
+*overtake detector bug: fast clean passes were discarded, so these counts are not comparable with v3.
+
+Findings:
+- **Reward v1/v2 did not teach avoidance**: collisions per 30 s stayed flat during training. Pushing through cost less than the speed reward it kept, impact speeds were measured after the physics solver (near 0), and the overtake reward was never paid (detector bug).
+- **The ray sensor works** (diagnostic: ~5% of rays hit cars, a car within 20 m ahead in ~10% of scans) — the agents were not blind.
+- **v3 halves collisions per km (1.40 → 0.76) and overtakes cleanly 172 times (88% clean)**, with 0 off-tracks. Training-log collisions dropped to ~10–30 per 30 s with 16 agents.
+- Traffic costs ~2 s per lap vs B60 alone (29.52 s) and lap spread grows from 0.08 to ~1.9 s.
+- Still open: B60 policy in traffic (the "B60_traffic" runs used the baseline driver).
+
 ## #10 — Baseline v3 repeat with seeded starts (2026-12-03)
 
 - Run label `baseline_v3_circle`, but it ran on the **Time Trial** track (914 m), not the circle — so it is a robustness repeat of #5 with Start Seed 3.

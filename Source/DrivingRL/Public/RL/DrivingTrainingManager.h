@@ -7,6 +7,9 @@
 #include "LearningAgentsPPOTrainer.h"
 #include "LearningAgentsTrainer.h"
 #include "LearningAgentsCommunicator.h"
+#include "Sensors/RaySensorComponent.h"
+#include "RL/DrivingInteractor.h"
+#include "RL/DrivingTrainingEnv.h"
 #include "DrivingTrainingManager.generated.h"
 
 class ADrivingPawn;
@@ -15,6 +18,7 @@ class ULearningAgentsManager;
 class ULearningAgentsNeuralNetwork;
 class UDrivingInteractor;
 class UDrivingTrainingEnv;
+class UDrivingTrafficComponent;
 
 UENUM()
 enum class EDrivingMode : uint8
@@ -86,6 +90,53 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Driving|Observations", meta = (EditCondition = "bUseLookahead", ClampMin = 100))
 	float LookaheadSpacing = 500.0f;
 
+	/** Replace the track samples (perfect map) with lane perception: lane offset, heading, edge distances, curvature ahead. Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations")
+	bool bUseLaneSensor = false;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations", meta = (EditCondition = "bUseLaneSensor"))
+	FLaneSensorSettings LaneSensor;
+
+	/** Phase 4: LiDAR-style ray fan around each car (sees other cars, with closing speed). Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations")
+	bool bUseRaySensor = false;
+
+	/** Copied to every car's sensor. NumRays changes the network input: needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations", meta = (EditCondition = "bUseRaySensor"))
+	FRaySensorSettings RaySensor;
+
+	/** Draw the viewed car's rays (green = nothing, red = car, yellow = other). */
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations", meta = (EditCondition = "bUseRaySensor"))
+	bool bDrawRays = true;
+
+	// --- Collisions
+
+	/** Phase 4: cars collide with each other (agents and traffic). Off = tutorial behaviour (pass through). */
+	UPROPERTY(EditAnywhere, Category = "Driving|Collisions")
+	bool bCarCollisions = false;
+
+	/** Impact, contact, safe-distance and overtake rewards. Reward changes keep the network shape: you can resume training. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Collisions")
+	FDrivingTrafficRewards TrafficRewards;
+
+	/**
+	 * Each agent gets a random top speed per episode (hidden from the policy, like a different engine),
+	 * so agents on the racing line catch up with each other. Doesn't change the network: training can resume.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Driving|Collisions")
+	bool bRandomSpeedLimits = false;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Collisions", meta = (EditCondition = "bRandomSpeedLimits", ClampMin = 20))
+	float SpeedLimitMinKmh = 70.0f;
+
+	/** B60 averages ~105 km/h on the Time Trial track; 160 is effectively unlimited. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Collisions", meta = (EditCondition = "bRandomSpeedLimits", ClampMin = 20))
+	float SpeedLimitMaxKmh = 160.0f;
+
+	/** Slower scripted cars to avoid / overtake. Select this component to set NumTrafficCars (0 = none) and speeds. */
+	UPROPERTY(VisibleAnywhere, Category = "Driving|Traffic")
+	TObjectPtr<UDrivingTrafficComponent> Traffic;
+
 	// --- Networks. Assign data assets (Misc > Data Asset > LearningAgentsNeuralNetwork) to keep weights.
 
 	UPROPERTY(EditAnywhere, Category = "Driving|Networks")
@@ -155,8 +206,20 @@ private:
 
 	FRandomStream SpawnRng;
 	double LastStatsTime = 0.0;
+	double LastStatsSimTime = 0.0;
+	struct FStatsSnapshot
+	{
+		int32 Collisions = 0;
+		int32 AtFault = 0;
+		int32 HardCrashes = 0;
+		int32 ContactSteps = 0;
+		int32 CleanOvertakes = 0;
+		int32 DirtyOvertakes = 0;
+	};
+	FStatsSnapshot LastStats;
 	bool bReady = false;
 
-	FTransform FindSpawnTransform() const;
+	FTransform FindSpawnTransform(const AActor* Ignore = nullptr) const;
+	void ClearContacts();
 	void ViewFirstCar();
 };

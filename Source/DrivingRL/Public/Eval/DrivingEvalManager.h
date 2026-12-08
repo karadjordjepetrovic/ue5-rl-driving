@@ -4,6 +4,9 @@
 #include "GameFramework/Actor.h"
 #include "Baseline/PurePursuit.h"
 #include "LearningAgentsPolicy.h"
+#include "Sensors/RaySensorComponent.h"
+#include "RL/DrivingInteractor.h"
+#include "RL/OvertakeTracker.h"
 #include "DrivingEvalManager.generated.h"
 
 class ADrivingPawn;
@@ -11,6 +14,7 @@ class ATrackSpline;
 class ULearningAgentsManager;
 class ULearningAgentsNeuralNetwork;
 class UDrivingInteractor;
+class UDrivingTrafficComponent;
 
 UENUM()
 enum class EEvalDriver : uint8
@@ -106,6 +110,26 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Eval")
 	bool bViewFirstCar = true;
 
+	// --- Collisions and traffic
+
+	/** Cars collide with each other. Collisions are counted either way (only when on can they happen). */
+	UPROPERTY(EditAnywhere, Category = "Eval|Collisions")
+	bool bCarCollisions = false;
+
+	/** Give the eval cars different top speeds, evenly spread from Min (car 0) to Max (last car). Same every run. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Collisions")
+	bool bSpreadSpeedLimits = false;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Collisions", meta = (EditCondition = "bSpreadSpeedLimits", ClampMin = 20))
+	float SpeedLimitMinKmh = 70.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Collisions", meta = (EditCondition = "bSpreadSpeedLimits", ClampMin = 20))
+	float SpeedLimitMaxKmh = 160.0f;
+
+	/** Slower scripted cars. Select this component to set NumTrafficCars (0 = none). Traffic speeds follow StartSeed. */
+	UPROPERTY(VisibleAnywhere, Category = "Eval|Collisions")
+	TObjectPtr<UDrivingTrafficComponent> Traffic;
+
 	// --- Baseline driver
 
 	UPROPERTY(EditAnywhere, Category = "Eval|Baseline")
@@ -122,6 +146,24 @@ protected:
 
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUseLookahead", ClampMin = 100))
 	float LookaheadSpacing = 500.0f;
+
+	/** Replace the track samples (perfect map) with lane perception: lane offset, heading, edge distances, curvature ahead. Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUseLaneSensor = false;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUseLaneSensor"))
+	FLaneSensorSettings LaneSensor;
+
+	/** Must match training. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUseRaySensor = false;
+
+	/** Must match training (at least NumRays; noise can differ for robustness tests). */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUseRaySensor"))
+	FRaySensorSettings RaySensor;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUseRaySensor"))
+	bool bDrawRays = true;
 
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
 	TObjectPtr<ULearningAgentsNeuralNetwork> EncoderNetwork;
@@ -167,6 +209,10 @@ private:
 		int32 FlyingLaps = 0;
 		int32 OffTracks = 0;
 		int32 Flips = 0;
+		double TotalDistance = 0.0; // cm driven along the track, all laps
+		FOvertakeTracker Overtakes;
+		int32 CleanOvertakes = 0;
+		int32 DirtyOvertakes = 0;
 	};
 
 	UPROPERTY(VisibleAnywhere, Category = "Eval")
@@ -209,6 +255,7 @@ private:
 	bool bChangedTimeStep = false;
 
 	FTransform TransformOnCentreLine(float Distance) const;
+	FTransform ClearRespawnTransform(float Distance, const AActor* Ignore) const;
 	void StartLap(int32 Index, bool bFlying);
 	void Finish(const TCHAR* Reason);
 	void ViewFirstCar();

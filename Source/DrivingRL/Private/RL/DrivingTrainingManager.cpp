@@ -3,6 +3,7 @@
 #include "RL/DrivingTrainingEnv.h"
 #include "Vehicle/DrivingPawn.h"
 #include "Track/TrackSpline.h"
+#include "Traffic/DrivingTrafficComponent.h"
 #include "DrivingRL.h"
 
 #include "LearningAgentsManager.h"
@@ -20,6 +21,7 @@ ADrivingTrainingManager::ADrivingTrainingManager()
 	CarClass = ADrivingPawn::StaticClass();
 
 	AgentManager = CreateDefaultSubobject<ULearningAgentsManager>(TEXT("LearningAgentsManager"));
+	Traffic = CreateDefaultSubobject<UDrivingTrafficComponent>(TEXT("Traffic"));
 
 	// 5.8 defaults the trainer script to behavior cloning; PPO needs its own module.
 	TrainerProcessSettings.TrainerFileName = TEXT("learning_core.train_ppo");
@@ -66,6 +68,10 @@ void ADrivingTrainingManager::BeginPlay()
 	Interactor->Track = Track;
 	Interactor->bUseLookahead = bUseLookahead;
 	Interactor->SetLookahead(LookaheadHorizon, LookaheadSpacing);
+	Interactor->bUseRaySensor = bUseRaySensor;
+	Interactor->bUseLaneSensor = bUseLaneSensor;
+	Interactor->LaneSettings = LaneSensor;
+	Interactor->RaySettings = RaySensor;
 	Interactor->SetupInteractor(ManagerRef);
 	ULearningAgentsInteractor* InteractorRef = Interactor;
 
@@ -103,6 +109,11 @@ void ADrivingTrainingManager::BeginPlay()
 		TrainingEnv = NewObject<UDrivingTrainingEnv>(AgentManager, TEXT("DrivingTrainingEnv"));
 		TrainingEnv->Track = Track;
 		TrainingEnv->SetSeed(Seed);
+		TrainingEnv->Traffic = Traffic;
+		TrainingEnv->TrafficRewards = TrafficRewards;
+		TrainingEnv->bRandomSpeedLimits = bRandomSpeedLimits;
+		TrainingEnv->SpeedLimitMinKmh = SpeedLimitMinKmh;
+		TrainingEnv->SpeedLimitMaxKmh = SpeedLimitMaxKmh;
 		TrainingEnv->SetupTrainingEnvironment(ManagerRef);
 		ULearningAgentsTrainingEnvironment* EnvRef = TrainingEnv;
 
@@ -135,16 +146,42 @@ void ADrivingTrainingManager::BeginPlay()
 			continue;
 		}
 		Car->AddTickPrerequisiteActor(this);
+		Car->SetCarCollision(bCarCollisions);
+		if (URaySensorComponent* Sensor = Car->GetRaySensor())
+		{
+			Sensor->Settings = RaySensor;
+			Sensor->SetNoiseSeed(Seed + i);
+			Sensor->DebugLifetime = DecisionInterval;
+			Sensor->bDrawDebug = bUseRaySensor && bDrawRays && Cars.Num() == 0; // first car only
+		}
+		if (bRandomSpeedLimits)
+		{
+			// Training re-rolls this every episode; in Infer each car keeps its own.
+			Car->SetSpeedLimit(SpawnRng.FRandRange(SpeedLimitMinKmh, SpeedLimitMaxKmh) / 0.036f);
+		}
 		Cars.Add(Car);
 		AgentManager->AddAgent(Car);
 	}
 
-	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations (%d look-ahead samples to %.0f m), memory %s, track %.0f m"),
+	// 7. Traffic (not agents): scripted cars at random slower speeds.
+	{
+		TArray<ADrivingPawn*> AgentCars;
+		for (ADrivingPawn* Car : Cars)
+		{
+			AgentCars.Add(Car);
+		}
+		Traffic->SpawnTraffic(Track, CarClass, AgentCars, bCarCollisions, Seed + 1000);
+	}
+
+	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations (%d look-ahead samples to %.0f m), memory %s, track %.0f m, lane sensor %s, rays %s (%s, %d rays), car collisions %s, traffic %d, speed limits %s"),
 		Mode == EDrivingMode::Train ? TEXT("TRAIN") : TEXT("INFER"),
 		Cars.Num(), bUseLookahead ? TEXT("B (look-ahead)") : TEXT("A (tutorial)"),
 		bUseLookahead ? Interactor->LookaheadDistances.Num() : 0, bUseLookahead ? LookaheadHorizon / 100.0f : 0.0f,
 		PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? TEXT("OFF") : TEXT("on"),
-		Track->GetLength() / 100.0f);
+		Track->GetLength() / 100.0f,
+		bUseLaneSensor ? TEXT("ON (replaces track samples)") : TEXT("off"), bUseRaySensor ? TEXT("ON") : TEXT("off"), RaySensor.Pattern == ERayPattern::Ring ? TEXT("ring") : TEXT("parallel"), bUseRaySensor ? RaySensor.GetNumRays() : 0,
+		bCarCollisions ? TEXT("ON") : TEXT("off"), Traffic->GetTrafficCars().Num(),
+		bRandomSpeedLimits ? *FString::Printf(TEXT("%.0f-%.0f km/h"), SpeedLimitMinKmh, SpeedLimitMaxKmh) : TEXT("off"));
 
 	if (bViewFirstCar && Cars.Num() > 0)
 	{
@@ -168,12 +205,42 @@ void ADrivingTrainingManager::Tick(float DeltaSeconds)
 	{
 		Trainer->RunTraining(TrainingSettings, TrainingGameSettings, true, true);
 
+		// Rewards/completions for this step have been read: start collecting contacts for the next one.
+		ClearContacts();
+		Traffic->UpdateTraffic(DecisionInterval);
+
 		const double Now = GetWorld()->GetTimeSeconds();
 		if (Now - LastStatsTime > 30.0)
 		{
 			LastStatsTime = Now;
-			UE_LOG(LogDrivingRL, Display, TEXT("Training: %.0f s sim time, %d episode resets, %d terminations (%d flips)"),
-				Now, TrainingEnv->NumResets, TrainingEnv->NumTerminations, TrainingEnv->NumFlips);
+			int32 Collisions = 0, AtFault = 0;
+			for (const ADrivingPawn* Car : Cars)
+			{
+				Collisions += Car ? Car->GetNumCollisions() : 0;
+				AtFault += Car ? Car->GetNumAtFaultCollisions() : 0;
+			}
+			// Per-interval numbers show the trend; the totals hide it.
+			UE_LOG(LogDrivingRL, Display, TEXT("Training: %.0f s sim | last %.0f s: %d collisions (%d at fault), %d hard crashes, %d contact steps, %d clean / %d dirty overtakes | totals: %d resets, %d terminations (%d flips), traffic respawns %d"),
+				Now, Now - LastStatsSimTime,
+				Collisions - LastStats.Collisions, AtFault - LastStats.AtFault, TrainingEnv->NumHardCrashes - LastStats.HardCrashes,
+				TrainingEnv->NumContactSteps - LastStats.ContactSteps,
+				TrainingEnv->NumCleanOvertakes - LastStats.CleanOvertakes, TrainingEnv->NumDirtyOvertakes - LastStats.DirtyOvertakes,
+				TrainingEnv->NumResets, TrainingEnv->NumTerminations, TrainingEnv->NumFlips, Traffic->GetNumRespawns());
+			if (bUseRaySensor && Interactor->DiagScans > 0)
+			{
+				UE_LOG(LogDrivingRL, Display, TEXT("Ray sensor: %.1f%% of rays hit a car, %.1f%% of scans see a car within 20 m ahead | stuck-contact terminations so far %d | tailgating steps so far %d"),
+					100.0 * Interactor->DiagCarRays / FMath::Max<int64>(1, Interactor->DiagRays),
+					100.0 * Interactor->DiagScansSeeingCarAhead / Interactor->DiagScans, TrainingEnv->NumStuckContacts, TrainingEnv->NumTailgatingSteps);
+				Interactor->DiagRays = Interactor->DiagCarRays = Interactor->DiagScans = Interactor->DiagScansSeeingCarAhead = 0;
+			}
+
+			LastStats.Collisions = Collisions;
+			LastStats.AtFault = AtFault;
+			LastStats.HardCrashes = TrainingEnv->NumHardCrashes;
+			LastStats.ContactSteps = TrainingEnv->NumContactSteps;
+			LastStats.CleanOvertakes = TrainingEnv->NumCleanOvertakes;
+			LastStats.DirtyOvertakes = TrainingEnv->NumDirtyOvertakes;
+			LastStatsSimTime = Now;
 		}
 	}
 	else
@@ -186,9 +253,11 @@ void ADrivingTrainingManager::Tick(float DeltaSeconds)
 			const bool bFlipped = Car && FVector::DotProduct(Car->GetActorUpVector(), FVector::UpVector) < 0.0f;
 			if (Car && (bFlipped || Track->GetDistanceFromTrack(Car->GetActorLocation()) > InferenceOffTrackDistance))
 			{
-				Car->ResetToTransform(FindSpawnTransform());
+				Car->ResetToTransform(FindSpawnTransform(Car));
 			}
 		}
+		ClearContacts();
+		Traffic->UpdateTraffic(DecisionInterval);
 	}
 }
 
@@ -202,7 +271,25 @@ void ADrivingTrainingManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	Super::EndPlay(EndPlayReason);
 }
 
-FTransform ADrivingTrainingManager::FindSpawnTransform() const
+void ADrivingTrainingManager::ClearContacts()
+{
+	for (ADrivingPawn* Car : Cars)
+	{
+		if (Car)
+		{
+			Car->ClearCarContact();
+		}
+	}
+	for (ADrivingPawn* Car : Traffic->GetTrafficCars())
+	{
+		if (Car)
+		{
+			Car->ClearCarContact();
+		}
+	}
+}
+
+FTransform ADrivingTrainingManager::FindSpawnTransform(const AActor* Ignore) const
 {
 	FTransform SpawnTransform;
 	constexpr int32 MaxAttempts = 64;
@@ -213,11 +300,15 @@ FTransform ADrivingTrainingManager::FindSpawnTransform() const
 		bool bClear = true;
 		for (const ADrivingPawn* Other : Cars)
 		{
-			if (Other && FVector::Dist(Other->GetActorLocation(), SpawnTransform.GetLocation()) < 1500.0f)
+			if (Other && Other != Ignore && FVector::Dist(Other->GetActorLocation(), SpawnTransform.GetLocation()) < 1500.0f)
 			{
 				bClear = false;
 				break;
 			}
+		}
+		if (bClear && Traffic)
+		{
+			bClear = Traffic->IsClear(SpawnTransform.GetLocation(), 1500.0f, Ignore);
 		}
 		if (bClear)
 		{

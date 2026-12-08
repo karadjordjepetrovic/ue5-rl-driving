@@ -2,6 +2,7 @@
 #include "RL/DrivingInteractor.h"
 #include "Vehicle/DrivingPawn.h"
 #include "Track/TrackSpline.h"
+#include "Traffic/DrivingTrafficComponent.h"
 #include "DrivingRL.h"
 
 #include "LearningAgentsManager.h"
@@ -26,6 +27,7 @@ ADrivingEvalManager::ADrivingEvalManager()
 
 	CarClass = ADrivingPawn::StaticClass();
 	AgentManager = CreateDefaultSubobject<ULearningAgentsManager>(TEXT("LearningAgentsManager"));
+	Traffic = CreateDefaultSubobject<UDrivingTrafficComponent>(TEXT("Traffic"));
 
 	// Default to the stage A networks (experiments #2); override for other policies.
 	static ConstructorHelpers::FObjectFinder<ULearningAgentsNeuralNetwork> EncoderFinder(TEXT("/Game/Learning/DA_DrivingEncoder.DA_DrivingEncoder"));
@@ -94,6 +96,10 @@ void ADrivingEvalManager::BeginPlay()
 		Interactor->Track = Track;
 		Interactor->bUseLookahead = bUseLookahead;
 		Interactor->SetLookahead(LookaheadHorizon, LookaheadSpacing);
+		Interactor->bUseRaySensor = bUseRaySensor;
+		Interactor->bUseLaneSensor = bUseLaneSensor;
+		Interactor->LaneSettings = LaneSensor;
+		Interactor->RaySettings = RaySensor;
 		Interactor->SetupInteractor(ManagerRef);
 		ULearningAgentsInteractor* InteractorRef = Interactor;
 
@@ -132,6 +138,19 @@ void ADrivingEvalManager::BeginPlay()
 			continue;
 		}
 		Car->AddTickPrerequisiteActor(this);
+		Car->SetCarCollision(bCarCollisions);
+		if (bSpreadSpeedLimits)
+		{
+			const float T = NumCars > 1 ? static_cast<float>(i) / (NumCars - 1) : 0.0f;
+			Car->SetSpeedLimit(FMath::Lerp(SpeedLimitMinKmh, SpeedLimitMaxKmh, T) / 0.036f);
+		}
+		if (URaySensorComponent* Sensor = Car->GetRaySensor())
+		{
+			Sensor->Settings = RaySensor;
+			Sensor->SetNoiseSeed(Seed + i);
+			Sensor->DebugLifetime = DecisionInterval;
+			Sensor->bDrawDebug = Driver == EEvalDriver::Policy && bUseRaySensor && bDrawRays && Cars.Num() == 0;
+		}
 		Cars.Add(Car);
 		States.AddDefaulted();
 		LastRespawnTime.Add(GetWorld()->GetTimeSeconds());
@@ -143,6 +162,15 @@ void ADrivingEvalManager::BeginPlay()
 		}
 	}
 
+	{
+		TArray<ADrivingPawn*> EvalCars;
+		for (ADrivingPawn* Car : Cars)
+		{
+			EvalCars.Add(Car);
+		}
+		Traffic->SpawnTraffic(Track, CarClass, EvalCars, bCarCollisions, StartSeed + 1000);
+	}
+
 	StartTime = GetWorld()->GetTimeSeconds();
 	LastProgressLog = StartTime;
 	bRunning = true;
@@ -152,6 +180,10 @@ void ADrivingEvalManager::BeginPlay()
 		Cars.Num(), LapsPerCar, Length / 100.0f, MaxEvalTimeSeconds, OffTrackDistance, BaselineController.CrossTrackGain, StartSeed,
 		bUseLookahead ? TEXT("on") : TEXT("off"), Interactor ? Interactor->LookaheadDistances.Num() : 0, bUseLookahead ? LookaheadHorizon / 100.0f : 0.0f,
 		PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? TEXT("OFF") : TEXT("on"));
+	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s': lane sensor %s, rays %s (%s, %d rays), car collisions %s, traffic %d, speed limits %s"),
+		*RunLabel, bUseLaneSensor ? TEXT("ON (replaces track samples)") : TEXT("off"), bUseRaySensor ? TEXT("ON") : TEXT("off"), RaySensor.Pattern == ERayPattern::Ring ? TEXT("ring") : TEXT("parallel"), bUseRaySensor ? RaySensor.GetNumRays() : 0,
+		bCarCollisions ? TEXT("ON") : TEXT("off"), Traffic->GetTrafficCars().Num(),
+		bSpreadSpeedLimits ? *FString::Printf(TEXT("%.0f-%.0f km/h"), SpeedLimitMinKmh, SpeedLimitMaxKmh) : TEXT("off"));
 
 	if (bViewFirstCar && Cars.Num() > 0)
 	{
@@ -190,6 +222,23 @@ void ADrivingEvalManager::Tick(float DeltaSeconds)
 	}
 
 	// 2. Measure.
+	// Track positions of every car (eval + traffic) for overtake counting.
+	TArray<FTrackedCar> AllCars;
+	for (const ADrivingPawn* Car : Cars)
+	{
+		if (Car)
+		{
+			AllCars.Add({ Car, Track->GetClosestDistance(Car->GetActorLocation()) });
+		}
+	}
+	for (const ADrivingPawn* Car : Traffic->GetTrafficCars())
+	{
+		if (Car)
+		{
+			AllCars.Add({ Car, Track->GetClosestDistance(Car->GetActorLocation()) });
+		}
+	}
+
 	bool bAllDone = true;
 	for (int32 i = 0; i < Cars.Num(); ++i)
 	{
@@ -228,13 +277,17 @@ void ADrivingEvalManager::Tick(float DeltaSeconds)
 			}
 			bFlipped ? ++S.Flips : ++S.OffTracks;
 			// Respawn on the centre line where it left; the interrupted lap is discarded.
-			Car->ResetToTransform(TransformOnCentreLine(Track->GetClosestDistance(Location)));
+			Car->ResetToTransform(ClearRespawnTransform(Track->GetClosestDistance(Location), Car));
+			S.Overtakes.Reset();
 			StartLap(i, false);
 		}
 		else
 		{
 			const float Distance = Track->GetClosestDistance(Location);
-			S.Progress += Track->SignedDelta(S.LastDistance, Distance);
+			const float Delta = Track->SignedDelta(S.LastDistance, Distance);
+			S.Progress += Delta;
+			S.TotalDistance += FMath::Max(0.0f, Delta);
+			S.CleanOvertakes += S.Overtakes.Update(*Car, Distance, Now, AllCars, *Track, S.DirtyOvertakes);
 			S.LastDistance = Distance;
 
 			S.DevSum += Deviation;
@@ -267,6 +320,16 @@ void ADrivingEvalManager::Tick(float DeltaSeconds)
 		bAllDone &= (S.FlyingLaps >= LapsPerCar);
 	}
 
+	// Contacts are counted by the cars themselves; reset the per-step state. Respawn stuck/crashed traffic.
+	for (ADrivingPawn* Car : Cars)
+	{
+		if (Car)
+		{
+			Car->ClearCarContact();
+		}
+	}
+	Traffic->UpdateTraffic(DecisionInterval);
+
 	// Progress every 60 s of sim time.
 	if (Now - LastProgressLog >= 60.0)
 	{
@@ -291,6 +354,25 @@ void ADrivingEvalManager::Tick(float DeltaSeconds)
 	{
 		Finish(TEXT("time limit"));
 	}
+}
+
+FTransform ADrivingEvalManager::ClearRespawnTransform(float Distance, const AActor* Ignore) const
+{
+	// With collisions on, don't drop the car onto another one: step back along the track until clear.
+	for (int32 Step = 0; Step < 8; ++Step)
+	{
+		const FTransform T = TransformOnCentreLine(Distance - Step * 1500.0f);
+		bool bClear = Traffic->IsClear(T.GetLocation(), 1000.0f, Ignore);
+		for (const ADrivingPawn* Other : Cars)
+		{
+			bClear &= !(Other && Other != Ignore && FVector::Dist(Other->GetActorLocation(), T.GetLocation()) < 1000.0f);
+		}
+		if (bClear)
+		{
+			return T;
+		}
+	}
+	return TransformOnCentreLine(Distance);
 }
 
 FTransform ADrivingEvalManager::TransformOnCentreLine(float Distance) const
@@ -384,12 +466,23 @@ void ADrivingEvalManager::Finish(const TCHAR* Reason)
 			SpeedSum += L.MeanSpeedKmh;
 		}
 	}
-	int32 OffTracks = 0, Flips = 0;
-	for (const FCarState& S : States)
+	int32 OffTracks = 0, Flips = 0, Collisions = 0, AtFault = 0, CleanOvertakes = 0, DirtyOvertakes = 0;
+	double TotalKm = 0.0;
+	for (int32 i = 0; i < States.Num(); ++i)
 	{
-		OffTracks += S.OffTracks;
-		Flips += S.Flips;
+		OffTracks += States[i].OffTracks;
+		Flips += States[i].Flips;
+		TotalKm += States[i].TotalDistance / 100000.0;
+		CleanOvertakes += States[i].CleanOvertakes;
+		DirtyOvertakes += States[i].DirtyOvertakes;
+		if (Cars.IsValidIndex(i) && Cars[i])
+		{
+			Collisions += Cars[i]->GetNumCollisions();
+			AtFault += Cars[i]->GetNumAtFaultCollisions();
+		}
 	}
+	const float CollisionsPerKm = TotalKm > 0.0 ? static_cast<float>(Collisions / TotalKm) : 0.0f;
+	const int32 NumTraffic = Traffic->GetTrafficCars().Num();
 
 	const int32 N = Times.Num();
 	float Best = 0.0f, Mean = 0.0f, Std = 0.0f;
@@ -408,17 +501,35 @@ void ADrivingEvalManager::Finish(const TCHAR* Reason)
 		TEXT("Eval '%s' (%s) finished: %s. Flying laps %d | best %.2f s | mean %.2f s | std %.2f s | mean dev %.0f cm | max dev %.0f cm | mean speed %.1f km/h | steer change %.3f | off-tracks %d | flips %d | %.1f sim min | %s"),
 		*RunLabel, *DriverName, Reason, N, Best, Mean, Std,
 		N ? DevSum / N : 0.0, DevMax, N ? SpeedSum / N : 0.0, N ? SteerSum / N : 0.0, OffTracks, Flips, SimMinutes, *LapFile);
+	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s' collisions: traffic %d | collisions %d (%d at fault) | %.1f km driven | %.2f collisions/km | overtakes %d clean, %d dirty"),
+		*RunLabel, NumTraffic, Collisions, AtFault, TotalKm, CollisionsPerKm, CleanOvertakes, DirtyOvertakes);
 
 	// One row per run, for comparing runs.
 	const FString SummaryFile = Dir / TEXT("summary.csv");
+	const FString Header = TEXT("time,run,driver,cars,flying_laps,best_s,mean_s,std_s,mean_dev_cm,max_dev_cm,mean_speed_kmh,steer_change,off_tracks,flips,sim_min,traffic,collisions,at_fault,collisions_per_km,clean_overtakes,dirty_overtakes");
 	FString Row;
 	if (!FPaths::FileExists(SummaryFile))
 	{
-		Row += TEXT("time,run,driver,cars,flying_laps,best_s,mean_s,std_s,mean_dev_cm,max_dev_cm,mean_speed_kmh,steer_change,off_tracks,flips,sim_min\n");
+		Row += Header + TEXT("\n");
 	}
-	Row += FString::Printf(TEXT("%s,%s,%s,%d,%d,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.4f,%d,%d,%.1f\n"),
+	else
+	{
+		// Older files lack the collision columns: upgrade the header line once (old rows just have fewer columns).
+		FString Existing;
+		if (FFileHelper::LoadFileToString(Existing, *SummaryFile) && !Existing.StartsWith(Header))
+		{
+			int32 LineEnd = INDEX_NONE;
+			if (Existing.FindChar(TEXT('\n'), LineEnd))
+			{
+				Existing = Header + Existing.Mid(LineEnd);
+				FFileHelper::SaveStringToFile(Existing, *SummaryFile);
+			}
+		}
+	}
+	Row += FString::Printf(TEXT("%s,%s,%s,%d,%d,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.4f,%d,%d,%.1f,%d,%d,%d,%.3f,%d,%d\n"),
 		*Stamp, *RunLabel, *DriverName, Cars.Num(), N, Best, Mean, Std,
-		N ? DevSum / N : 0.0, DevMax, N ? SpeedSum / N : 0.0, N ? SteerSum / N : 0.0, OffTracks, Flips, SimMinutes);
+		N ? DevSum / N : 0.0, DevMax, N ? SpeedSum / N : 0.0, N ? SteerSum / N : 0.0, OffTracks, Flips, SimMinutes,
+		NumTraffic, Collisions, AtFault, CollisionsPerKm, CleanOvertakes, DirtyOvertakes);
 	FFileHelper::SaveStringToFile(Row, *SummaryFile, FFileHelper::EEncodingOptions::AutoDetect, &IFileManager::Get(), FILEWRITE_Append);
 
 	if (bQuitWhenDone)
