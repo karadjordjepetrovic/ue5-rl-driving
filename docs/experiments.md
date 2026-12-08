@@ -2,6 +2,23 @@
 
 One entry per run. Newest first.
 
+## #14 — L5b: wider front rays + stronger tailgating penalty (2026-12-08)
+
+- **Training:** resumed from L5 (#13), ~1 h 45 min. Front ray spacing 45 → 100 cm (front rays cover ±2 m), Headway Penalty −1 → −2, Headway Threshold 1 → 1.5 s. Everything else as L5.
+- **Training log (per 30 s):** collisions ~20 → ~10–13, dirty overtakes 5–10 → 1–5, clean overtakes steady at 25–30; tailgating steps barely moved (~650–720 → ~620–650); average return flat at ~200.
+- **Eval `L5b_speeds`:** same test as #12/#13 (24 cars, speeds spread 70–160 km/h, no traffic, 10 min).
+
+| Run | Flying laps | Best | Mean | Std | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty | Steer change |
+|---|---|---|---|---|---|---|---|---|---|
+| TTR v4 (#12) | 155 | 30.90 s | 34.94 s | 3.13 s | 201 + 11 flips | 1610 (835) | 4.53 | 329 / 293 (53%) | 0.047 |
+| L5 (#13) | 170 | 32.60 s | 36.19 s | 3.16 s | 187 + 2 flips | 1011 (512) | 2.85 | 335 / 169 (66%) | 0.138 |
+| **L5b** | 167 | 32.50 s | 35.45 s | 3.02 s | 190 + 3 flips | 588 (296) | **1.64** | **430 / 95 (82%)** | 0.141 |
+
+Findings:
+- **Safest policy so far on this test:** collisions per km −42% vs L5 and −64% vs v4; 28% more clean overtakes and 44% fewer dirty ones. Seeing ±2 m ahead plus a real cost for tailgating lets cars pass instead of push.
+- Laps slightly faster than L5 (mean −0.7 s) but still ~0.5 s slower than v4: the lane sensor drives a less precise line than the 60 m map samples.
+- **Still open:** off-tracks unchanged (~190 in 10 min, hotspots at 220–260 m and 420–440 m), steering still 3x jerkier than v4, and convoys persist in training (tailgating steps flat).
+
 ## #13 — L5: lane sensor + parallel rays + doubled safety penalties (2026-12-08)
 
 - **Observations (56):** lane sensor (offset, heading sin/cos, left/right edge, curvature at 0–50 m every 10 m) + velocity + parallel rays (5 front 45 cm apart / 60 m, 3 left + 3 right / 5 m, 3 back / 10 m) × distance, is-car, closing speed. No track samples, no memory.
