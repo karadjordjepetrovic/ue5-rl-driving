@@ -2,6 +2,33 @@
 
 One entry per run. Newest first.
 
+## #16 — v6 retrained: ego state, no comfort penalty (2026-12-08/09)
+
+- **Setup:** as L5b (#14) plus ego state inputs (own top speed, current steering, current throttle/brake; 59 inputs). Comfort penalty 0. From scratch, ~11.7 h overnight.
+- **Training:** return >140 after ~1.5 h, ~200 after ~3 h, then slowly ~205–220. Tailgating steps per 30 s ~600–700 throughout (same as L5/L5b): convoys still form in training (16 agents, random respawns, 4 traffic).
+- **Eval `V6_speeds`:** same test as #12–#14 (24 cars, speeds spread 70–160 km/h, no traffic).
+
+| Run | Flying laps | Best | Mean | Std | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty | Steer change |
+|---|---|---|---|---|---|---|---|---|---|
+| TTR v4 (#12) | 155 | 30.90 s | 34.94 s | 3.13 s | 201 + 11 flips | 1610 (835) | 4.53 | 329 / 293 (53%) | 0.047 |
+| L5b (#14) | 167 | 32.50 s | 35.45 s | 3.02 s | 190 + 3 flips | 588 (296) | 1.64 | 430 / 95 (82%) | 0.141 |
+| **v6** | 146 (all done in 5.1 min) | 33.70 s | 37.89 s | 3.38 s | **10** | 111 (56) | **0.63** | 155 / 19 (**89%**) | 0.170 |
+
+Findings:
+- **Safest and cleanest policy so far:** collisions per km −62% vs L5b, off-tracks 190 → 10, 89% of overtakes clean. Knowing its own top speed (and current controls) lets each car drive within its limits instead of pushing.
+- **Slower and still jerky:** mean lap +2.4 s vs L5b; steering change 0.170. It trades speed for safety, as the doubled penalties ask.
+- Fewer overtakes (155 vs 430) partly because the run finished in half the time (all laps done in 5.1 min vs 10 min time limit).
+- No convoys seen in the eval, but they persist in training.
+- Next: optional comfort fine-tune (−0.3, resume) for the steering; imitation learning from recorded driving.
+
+## #15 — v6 from scratch: ego state + steering comfort penalty (2026-12-08) — stopped
+
+- **Setup:** as L5b (#14) plus ego state inputs (own top speed, current steering, current throttle/brake; 59 inputs) and a comfort penalty of −1 × |steering change| per decision. From scratch.
+- **After ~2.5 h:** average return only ~+19 with episodes ~40 steps (4 s) — cars still leave the track every few seconds. L5 from scratch was at ~110 by iteration 1440 and ~190 by 2400; v6 was at ~19 at iteration 3300 (~3x slower).
+- **Cause (most likely):** the comfort penalty. Early in training the policy's own exploration noise changes the steering every step, so the penalty mostly punishes exploring (~−1/step, more than the speed reward a slow car earns). Action-rate penalties are normally added when fine-tuning a policy that already drives.
+- **Convoys:** tailgating steps per 30 s rose (~100 → ~385) as cars started to drive; the effect of the top-speed input can't be judged before the policy drives properly.
+- **Decision:** stop; retrain v6 without the comfort penalty (default now 0), then fine-tune with a small penalty (−0.3).
+
 ## #14 — L5b: wider front rays + stronger tailgating penalty (2026-12-08)
 
 - **Training:** resumed from L5 (#13), ~1 h 45 min. Front ray spacing 45 → 100 cm (front rays cover ±2 m), Headway Penalty −1 → −2, Headway Threshold 1 → 1.5 s. Everything else as L5.

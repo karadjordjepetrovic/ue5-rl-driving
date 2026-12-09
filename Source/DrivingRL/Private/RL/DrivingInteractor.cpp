@@ -14,6 +14,7 @@ namespace DrivingNames
 	static const FName Location(TEXT("Location"));
 	static const FName Direction(TEXT("Direction"));
 	static const FName Lane(TEXT("Lane"));
+	static const FName Ego(TEXT("Ego"));
 	static const FName Rays(TEXT("Rays"));
 	static const FName RayDistance(TEXT("RayDistance"));
 	static const FName RayIsCar(TEXT("RayIsCar"));
@@ -55,6 +56,10 @@ void UDrivingInteractor::SpecifyAgentObservation_Implementation(FLearningAgentsO
 		Root.Add(DrivingNames::Track, TrackElement);
 	}
 	Root.Add(DrivingNames::Car, ULearningAgentsObservations::SpecifyVelocityObservation(InObservationSchema, VelocityNorm));
+	if (bUseEgoState)
+	{
+		Root.Add(DrivingNames::Ego, ULearningAgentsObservations::SpecifyContinuousObservation(InObservationSchema, 3, FLearningAgentsObservationNormalizationSettings(), true, DrivingNames::Ego));
+	}
 
 	if (bUseRaySensor)
 	{
@@ -124,6 +129,15 @@ void UDrivingInteractor::GatherAgentObservation_Implementation(FLearningAgentsOb
 		Root.Add(DrivingNames::Track, TrackElement);
 	}
 	Root.Add(DrivingNames::Car, ULearningAgentsObservations::MakeVelocityObservation(InObservationObject, Car->GetVelocity(), CarTransform));
+	if (bUseEgoState)
+	{
+		const float LimitKmh = Car->GetSpeedLimit() > 0.0f ? Car->GetSpeedLimit() * 0.036f : TopSpeedScaleKmh;
+		TArray<float> Ego;
+		Ego.Add(FMath::Clamp(LimitKmh / FMath::Max(TopSpeedScaleKmh, 1.0f), 0.0f, 2.0f));
+		Ego.Add(Car->GetLastSteer());
+		Ego.Add(Car->GetLastThrottleBrake());
+		Root.Add(DrivingNames::Ego, ULearningAgentsObservations::MakeContinuousObservation(InObservationObject, Ego, true, DrivingNames::Ego));
+	}
 
 	if (bUseRaySensor)
 	{

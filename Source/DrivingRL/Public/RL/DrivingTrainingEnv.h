@@ -81,6 +81,16 @@ struct DRIVINGRL_API FDrivingTrafficRewards
 	UPROPERTY(EditAnywhere, Category = "Safe distance", meta = (Units = "cm"))
 	float CarLength = 450.0f;
 
+	// --- Comfort
+
+	/**
+	 * Penalty per unit of steering change between decisions (steering is -1..1, so a full flip = 2 units). 0 = off.
+	 * Use only to FINE-TUNE a policy that already drives: from scratch it punishes exploration noise and
+	 * slowed v6 learning ~3x (experiments #15). Try -0.3 when resuming.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Comfort")
+	float SteeringChangePenalty = 0.0f;
+
 	// --- Overtaking
 
 	/** Reward for a clean overtake (no contact around it). Dirty overtakes earn nothing. 0 = off. */
@@ -178,6 +188,7 @@ private:
 
 	/** One per agent id. */
 	TArray<FOvertakeTracker> Overtakes;
+	TArray<float> PrevSteer;
 
 	/** All cars (agents + traffic) with their track distance, rebuilt once per frame. */
 	TArray<FTrackedCar> AllCars;

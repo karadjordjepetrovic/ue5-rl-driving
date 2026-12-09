@@ -70,6 +70,7 @@ void ADrivingTrainingManager::BeginPlay()
 	Interactor->SetLookahead(LookaheadHorizon, LookaheadSpacing);
 	Interactor->bUseRaySensor = bUseRaySensor;
 	Interactor->bUseLaneSensor = bUseLaneSensor;
+	Interactor->bUseEgoState = bUseEgoState;
 	Interactor->LaneSettings = LaneSensor;
 	Interactor->RaySettings = RaySensor;
 	Interactor->SetupInteractor(ManagerRef);
@@ -173,13 +174,13 @@ void ADrivingTrainingManager::BeginPlay()
 		Traffic->SpawnTraffic(Track, CarClass, AgentCars, bCarCollisions, Seed + 1000);
 	}
 
-	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations (%d look-ahead samples to %.0f m), memory %s, track %.0f m, lane sensor %s, rays %s (%s, %d rays), car collisions %s, traffic %d, speed limits %s"),
+	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations (%d look-ahead samples to %.0f m), memory %s, track %.0f m, lane sensor %s, ego state %s, rays %s (%s, %d rays), car collisions %s, traffic %d, speed limits %s"),
 		Mode == EDrivingMode::Train ? TEXT("TRAIN") : TEXT("INFER"),
 		Cars.Num(), bUseLookahead ? TEXT("B (look-ahead)") : TEXT("A (tutorial)"),
 		bUseLookahead ? Interactor->LookaheadDistances.Num() : 0, bUseLookahead ? LookaheadHorizon / 100.0f : 0.0f,
 		PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? TEXT("OFF") : TEXT("on"),
 		Track->GetLength() / 100.0f,
-		bUseLaneSensor ? TEXT("ON (replaces track samples)") : TEXT("off"), bUseRaySensor ? TEXT("ON") : TEXT("off"), RaySensor.Pattern == ERayPattern::Ring ? TEXT("ring") : TEXT("parallel"), bUseRaySensor ? RaySensor.GetNumRays() : 0,
+		bUseLaneSensor ? TEXT("ON (replaces track samples)") : TEXT("off"), bUseEgoState ? TEXT("ON") : TEXT("off"), bUseRaySensor ? TEXT("ON") : TEXT("off"), RaySensor.Pattern == ERayPattern::Ring ? TEXT("ring") : TEXT("parallel"), bUseRaySensor ? RaySensor.GetNumRays() : 0,
 		bCarCollisions ? TEXT("ON") : TEXT("off"), Traffic->GetTrafficCars().Num(),
 		bRandomSpeedLimits ? *FString::Printf(TEXT("%.0f-%.0f km/h"), SpeedLimitMinKmh, SpeedLimitMaxKmh) : TEXT("off"));
 

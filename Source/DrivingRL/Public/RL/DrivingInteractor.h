@@ -46,6 +46,7 @@ struct DRIVINGRL_API FLaneSensorSettings
  * Stage A (base tutorial):  Track { Location, Direction } at the closest spline point + Car velocity.
  * Stage B (look-ahead):     Track = StaticArray of { Location, Direction } at LookaheadDistances ahead.
  * Lane sensor (optional):   Lane[5 + curvatures] replaces Track: lane offset, heading error, edge distances, curvature ahead.
+ * Ego state (optional):     Ego[3] = own top speed, last steering, last throttle/brake (what the car's own CAN bus reports).
  * Ray sensor (optional):    Rays { Distance[N], IsCar[N], Closing[N] } from the car's URaySensorComponent.
  * Actions:                  Struct { Steering, ThrottleBrake }, both floats.
  *
@@ -93,6 +94,14 @@ public:
 
 	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseLaneSensor"))
 	FLaneSensorSettings LaneSettings;
+
+	/** Add the car's own state: its top speed (speed limit), and the steering / throttle-brake it is currently applying. */
+	UPROPERTY(EditAnywhere, Category = "Observations")
+	bool bUseEgoState = false;
+
+	/** Top speed is divided by this; a car without a limit reports this value (= 1.0). */
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseEgoState", ClampMin = 20))
+	float TopSpeedScaleKmh = 160.0f;
 
 	/** Add the LiDAR-style ray fan. Each car's sensor must use the same RaySettings (the managers copy them). */
 	UPROPERTY(EditAnywhere, Category = "Observations")

@@ -139,6 +139,15 @@ void UDrivingTrainingEnv::GatherAgentReward_Implementation(float& OutReward, con
 	{
 		Overtakes.SetNum(AgentId + 1);
 	}
+	if (PrevSteer.Num() <= AgentId)
+	{
+		PrevSteer.SetNumZeroed(AgentId + 1);
+	}
+
+	// Comfort: steering is applied per decision, so compare with the previous decision.
+	const float SteerChange = FMath::Abs(Car->GetLastSteer() - PrevSteer[AgentId]);
+	PrevSteer[AgentId] = Car->GetLastSteer();
+	const float ComfortReward = TrafficRewards.SteeringChangePenalty * SteerChange;
 
 	const USplineComponent* Spline = Track->GetSpline();
 	const FVector Location = Car->GetActorLocation();
@@ -152,7 +161,7 @@ void UDrivingTrainingEnv::GatherAgentReward_Implementation(float& OutReward, con
 
 	const float FlipReward = (bTerminateWhenFlipped && IsFlipped(Car)) ? OffTrackPenalty : 0.0f;
 
-	OutReward = SpeedReward + OffTrackReward + FlipReward + TrafficReward(*Car, AgentId);
+	OutReward = SpeedReward + OffTrackReward + FlipReward + ComfortReward + TrafficReward(*Car, AgentId);
 }
 
 void UDrivingTrainingEnv::GatherAgentCompletion_Implementation(ELearningAgentsCompletion& OutCompletion, const int32 AgentId)
@@ -246,6 +255,10 @@ void UDrivingTrainingEnv::ResetAgentEpisode_Implementation(const int32 AgentId)
 	if (Overtakes.IsValidIndex(AgentId))
 	{
 		Overtakes[AgentId].Reset();
+	}
+	if (PrevSteer.IsValidIndex(AgentId))
+	{
+		PrevSteer[AgentId] = 0.0f; // ResetToTransform zeroes the controls
 	}
 	++NumResets;
 }

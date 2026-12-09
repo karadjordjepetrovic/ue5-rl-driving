@@ -97,6 +97,10 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Driving|Observations", meta = (EditCondition = "bUseLaneSensor"))
 	FLaneSensorSettings LaneSensor;
 
+	/** Own state as inputs: top speed (speed limit), current steering, current throttle/brake. Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Observations")
+	bool bUseEgoState = false;
+
 	/** Phase 4: LiDAR-style ray fan around each car (sees other cars, with closing speed). Changing it needs fresh networks. */
 	UPROPERTY(EditAnywhere, Category = "Driving|Observations")
 	bool bUseRaySensor = false;

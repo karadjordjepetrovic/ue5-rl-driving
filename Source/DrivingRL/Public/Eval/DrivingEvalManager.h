@@ -154,6 +154,10 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUseLaneSensor"))
 	FLaneSensorSettings LaneSensor;
 
+	/** Own state as inputs: top speed (speed limit), current steering, current throttle/brake. Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUseEgoState = false;
+
 	/** Must match training. */
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
 	bool bUseRaySensor = false;
