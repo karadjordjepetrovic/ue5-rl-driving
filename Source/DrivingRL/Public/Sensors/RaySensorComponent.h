@@ -11,6 +11,11 @@ enum class ERayPattern : uint8
 	Ring,
 	/** Parallel beams from the car's body edges: a row to the front, left, right and back (each with its own count, spacing and range). */
 	Parallel,
+	/**
+	 * Evenly spaced rays from the car centre (ray 0 straight ahead), each as long as a teardrop shape around the car:
+	 * long at the front tip, falling off quickly towards the sides, short at the sides and rounded at the back.
+	 */
+	Droplet,
 };
 
 /** LiDAR-style rays around the car. Changing the pattern or ray counts changes the network inputs: needs fresh networks. */
@@ -77,10 +82,72 @@ struct DRIVINGRL_API FRaySensorSettings
 	UPROPERTY(EditAnywhere, Category = "Rays|Parallel", meta = (Units = "cm"))
 	float BodyHalfWidth = 95.0f;
 
+	// --- Droplet pattern
+
+	/** Rays evenly around the car, ray 0 straight ahead. Use a multiple of 4 so front, right, back and left each get a ray (20 = every 18 degrees). */
+	UPROPERTY(EditAnywhere, Category = "Rays|Droplet", meta = (ClampMin = 4, ClampMax = 128))
+	int32 DropletRays = 20;
+
+	/**
+	 * Extra rays at the front: splits this many of the gaps on EACH side of straight ahead in half.
+	 * 2 with 20 rays adds +-9 and +-27 degrees (24 rays in total). 0 = evenly spaced only.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Rays|Droplet", meta = (ClampMin = 0, ClampMax = 8))
+	int32 DropletDenseFrontGaps = 2;
+
+	/** Length of the straight-ahead ray (the droplet's tip). */
+	UPROPERTY(EditAnywhere, Category = "Rays|Droplet", meta = (Units = "cm", ClampMin = 100))
+	float DropletFrontRange = 6000.0f;
+
+	/** Length of the rays straight left and right. */
+	UPROPERTY(EditAnywhere, Category = "Rays|Droplet", meta = (Units = "cm", ClampMin = 100))
+	float DropletSideRange = 500.0f;
+
+	/** Length of the straight-back ray. */
+	UPROPERTY(EditAnywhere, Category = "Rays|Droplet", meta = (Units = "cm", ClampMin = 100))
+	float DropletBackRange = 1000.0f;
+
+	/** How pointed the front is: higher = the range drops faster away from straight ahead. 4 gives about 50 m at 18 degrees, 28 m at 36, 12 m at 54. */
+	UPROPERTY(EditAnywhere, Category = "Rays|Droplet", meta = (ClampMin = 1.0, ClampMax = 16.0))
+	float DropletTipSharpness = 4.0f;
+
+	/** All droplet ray directions, in degrees from straight ahead (+ = right), sorted from -180 to 180. */
+	void GetDropletAngles(TArray<float>& OutAngles) const
+	{
+		OutAngles.Reset();
+		const int32 Num = FMath::Max(1, DropletRays);
+		const float Step = 360.0f / Num;
+		for (int32 i = 0; i < Num; ++i)
+		{
+			const float Angle = Step * i;
+			OutAngles.Add(Angle > 180.0f ? Angle - 360.0f : Angle);
+		}
+		for (int32 Gap = 0; Gap < FMath::Min(DropletDenseFrontGaps, Num / 2); ++Gap)
+		{
+			OutAngles.Add(Step * (Gap + 0.5f));
+			OutAngles.Add(-Step * (Gap + 0.5f));
+		}
+		OutAngles.Sort();
+	}
+
+	/** Droplet length for a direction (degrees from straight ahead): front half Side + (Front - Side) * cos^Sharpness, back half Side + (Back - Side) * cos^2. */
+	float GetDropletRange(float AngleDeg) const
+	{
+		const float C = FMath::Cos(FMath::DegreesToRadians(AngleDeg));
+		return C >= 0.0f
+			? DropletSideRange + (DropletFrontRange - DropletSideRange) * FMath::Pow(C, DropletTipSharpness)
+			: DropletSideRange + (DropletBackRange - DropletSideRange) * C * C;
+	}
+
 	/** Total number of rays for the current pattern (this is the network input size per ray channel). */
 	int32 GetNumRays() const
 	{
-		return Pattern == ERayPattern::Ring ? FMath::Max(1, NumRays) : FMath::Max(1, FrontRays + 2 * SideRays + BackRays);
+		switch (Pattern)
+		{
+		case ERayPattern::Parallel: return FMath::Max(1, FrontRays + 2 * SideRays + BackRays);
+		case ERayPattern::Droplet:  return FMath::Max(1, DropletRays) + 2 * FMath::Min(DropletDenseFrontGaps, FMath::Max(1, DropletRays) / 2);
+		default:                    return FMath::Max(1, NumRays);
+		}
 	}
 
 	/** Closing speed is divided by this before going into the network. */

@@ -2,6 +2,24 @@
 
 One entry per run. Newest first.
 
+## #17 — v7: droplet LiDAR, 24 rays (2026-12-09)
+
+- **Setup:** as v6 (#16) but the ray sensor is the **droplet** pattern: 20 rays every 18 degrees plus 4 extra at +-9 and +-27 degrees; lengths from a teardrop (60 m ahead, 50 m at 18, 28.6 m at 36, 5 m to the sides, 10 m back). Rays start at the car centre. 89 inputs. From scratch, ~8 h.
+- **Training:** return ~160 after ~1.5 h, ~190–200 plateau from ~2 h. Tailgating steps per 30 s ~550–650 (v6: ~600–700): convoys still form in training.
+- **Eval `V7_speeds`:** same test as #12–#16 (24 cars, speeds spread 70–160 km/h, no traffic, 10 min).
+
+| Run | Flying laps | Best | Mean | Std | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty | Steer change |
+|---|---|---|---|---|---|---|---|---|---|
+| L5b (#14) | 167 | 32.50 s | 35.45 s | 3.02 s | 190 + 3 flips | 588 (296) | 1.64 | 430 / 95 (82%) | 0.141 |
+| v6 (#16) | 146 (done in 5.1 min) | 33.70 s | 37.89 s | 3.38 s | 10 | 111 (56) | 0.63 | 155 / 19 (89%) | 0.170 |
+| **v7** | 239 (10 min limit) | 35.70 s | 38.52 s | **1.76 s** | 87 | 138 (69) | **0.41** | 192 / 15 (**93%**) | 0.156 |
+
+Findings:
+- **Fewest collisions per km yet** (−35% vs v6) and the cleanest overtaking (93%). Seeing diagonally ahead with long rays lets cars judge gaps before pulling out.
+- **Most consistent laps:** spread halved (3.38 → 1.76 s), smoother steering than v6.
+- **Worse than v6 on off-tracks** (10 → 87; hotspots 60–80 m, 360–380 m, 220–240 m) and slightly slower (+0.6 s mean). The off-tracks kept cars from finishing their laps within 10 min. Likely cause: with the lane sensor and short side rays the car has no direct view of the road edge — the rays don't hit the flat road edge, only kerbs/walls.
+- Convoys still form in training.
+
 ## #16 — v6 retrained: ego state, no comfort penalty (2026-12-08/09)
 
 - **Setup:** as L5b (#14) plus ego state inputs (own top speed, current steering, current throttle/brake; 59 inputs). Comfort penalty 0. From scratch, ~11.7 h overnight.

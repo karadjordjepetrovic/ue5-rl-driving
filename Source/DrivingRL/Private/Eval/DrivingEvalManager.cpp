@@ -182,7 +182,7 @@ void ADrivingEvalManager::BeginPlay()
 		bUseLookahead ? TEXT("on") : TEXT("off"), Interactor ? Interactor->LookaheadDistances.Num() : 0, bUseLookahead ? LookaheadHorizon / 100.0f : 0.0f,
 		PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? TEXT("OFF") : TEXT("on"));
 	UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s': lane sensor %s, ego state %s, rays %s (%s, %d rays), car collisions %s, traffic %d, speed limits %s"),
-		*RunLabel, bUseLaneSensor ? TEXT("ON (replaces track samples)") : TEXT("off"), bUseEgoState ? TEXT("ON") : TEXT("off"), bUseRaySensor ? TEXT("ON") : TEXT("off"), RaySensor.Pattern == ERayPattern::Ring ? TEXT("ring") : TEXT("parallel"), bUseRaySensor ? RaySensor.GetNumRays() : 0,
+		*RunLabel, bUseLaneSensor ? TEXT("ON (replaces track samples)") : TEXT("off"), bUseEgoState ? TEXT("ON") : TEXT("off"), bUseRaySensor ? TEXT("ON") : TEXT("off"), RaySensor.Pattern == ERayPattern::Ring ? TEXT("ring") : (RaySensor.Pattern == ERayPattern::Parallel ? TEXT("parallel") : TEXT("droplet")), bUseRaySensor ? RaySensor.GetNumRays() : 0,
 		bCarCollisions ? TEXT("ON") : TEXT("off"), Traffic->GetTrafficCars().Num(),
 		bSpreadSpeedLimits ? *FString::Printf(TEXT("%.0f-%.0f km/h"), SpeedLimitMinKmh, SpeedLimitMaxKmh) : TEXT("off"));
 

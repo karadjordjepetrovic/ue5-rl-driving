@@ -23,6 +23,16 @@ void URaySensorComponent::GetRayLocal(int32 Index, FVector& OutStart, FVector& O
 		return;
 	}
 
+	if (S.Pattern == ERayPattern::Droplet)
+	{
+		const float AngleDeg = GetRayAngle(Index);
+		const float AngleRad = FMath::DegreesToRadians(AngleDeg);
+		OutStart = FVector::ZeroVector;
+		OutDir = FVector(FMath::Cos(AngleRad), FMath::Sin(AngleRad), 0.0f);
+		OutRange = S.GetDropletRange(AngleDeg);
+		return;
+	}
+
 	// Offset of ray i in a row of N rays, centred: (i - (N-1)/2) * spacing.
 	auto RowOffset = [](int32 i, int32 N, float Spacing) { return (i - (N - 1) * 0.5f) * Spacing; };
 
@@ -59,6 +69,13 @@ void URaySensorComponent::GetRayLocal(int32 Index, FVector& OutStart, FVector& O
 
 float URaySensorComponent::GetRayAngle(int32 Index) const
 {
+	if (Settings.Pattern == ERayPattern::Droplet)
+	{
+		TArray<float> Angles;
+		Settings.GetDropletAngles(Angles);
+		return Angles.IsValidIndex(Index) ? Angles[Index] : 0.0f;
+	}
+
 	if (Settings.Pattern == ERayPattern::Parallel)
 	{
 		FVector Start, Dir;
