@@ -27,6 +27,14 @@ struct DRIVINGRL_API FRaySensorSettings
 	UPROPERTY(EditAnywhere, Category = "Rays")
 	ERayPattern Pattern = ERayPattern::Ring;
 
+	/**
+	 * false = rays pass through cars and only hit the world (road, kerbs, walls). For curriculum stage 1
+	 * (driving alone, collisions off): the agent then never sees cars instead of learning to ignore them.
+	 * Doesn't change the network inputs, so stage 2 can continue from the same weights with this on.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Rays")
+	bool bDetectCars = true;
+
 	/** Ring: rays in a full 360 degree ring around the car. */
 	UPROPERTY(EditAnywhere, Category = "Rays", meta = (ClampMin = 4, ClampMax = 256))
 	int32 NumRays = 36;

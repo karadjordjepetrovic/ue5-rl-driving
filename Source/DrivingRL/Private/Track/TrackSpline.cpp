@@ -58,6 +58,12 @@ float ATrackSpline::GetClosestDistance(const FVector& WorldLocation) const
 	return Spline->GetDistanceAlongSplineAtLocation(WorldLocation, ESplineCoordinateSpace::World);
 }
 
+bool ATrackSpline::IsBelowTrack(const FVector& WorldLocation, float Depth) const
+{
+	const FVector Closest = Spline->FindLocationClosestToWorldLocation(WorldLocation, ESplineCoordinateSpace::World);
+	return WorldLocation.Z < Closest.Z - Depth;
+}
+
 float ATrackSpline::GetDistanceFromTrack(const FVector& WorldLocation) const
 {
 	const FVector Closest = Spline->FindLocationClosestToWorldLocation(WorldLocation, ESplineCoordinateSpace::World);
@@ -81,9 +87,31 @@ FTransform ATrackSpline::SampleSpawnTransform(const FRandomStream& Rng) const
 	FVector Location = Spline->GetLocationAtDistanceAlongSpline(Distance, ESplineCoordinateSpace::World);
 	const FRotator SplineRotation = Spline->GetRotationAtDistanceAlongSpline(Distance, ESplineCoordinateSpace::World);
 
+	const FVector CentreLine = Location;
 	Location.X += (Rng.FRand() - 0.5f) * 2.0f * SpawnPositionJitter;
 	Location.Y += (Rng.FRand() - 0.5f) * 2.0f * SpawnPositionJitter;
-	Location.Z += SpawnHeight;
+
+	// Snap to the ground at the jittered spot: on slopes and banking the terrain beside the centre line can be
+	// higher than the centre line, and a car spawned inside the terrain falls through the world.
+	bool bGrounded = false;
+	if (UWorld* World = GetWorld())
+	{
+		FCollisionObjectQueryParams Ground;
+		Ground.AddObjectTypesToQuery(ECC_WorldStatic);
+		FHitResult Hit;
+		const FVector TraceStart = FVector(Location.X, Location.Y, CentreLine.Z + 1500.0f);
+		const FVector TraceEnd = FVector(Location.X, Location.Y, CentreLine.Z - 1500.0f);
+		if (World->LineTraceSingleByObjectType(Hit, TraceStart, TraceEnd, Ground, FCollisionQueryParams(SCENE_QUERY_STAT(TrackSpawnGround), false, this)))
+		{
+			Location.Z = Hit.Location.Z + SpawnHeight;
+			bGrounded = true;
+		}
+	}
+	if (!bGrounded)
+	{
+		// No ground found at the jittered spot: use the centre line itself.
+		Location = CentreLine + FVector(0.0f, 0.0f, SpawnHeight);
+	}
 
 	const float Yaw = SplineRotation.Yaw + (Rng.FRand() - 0.5f) * 2.0f * SpawnYawJitter;
 

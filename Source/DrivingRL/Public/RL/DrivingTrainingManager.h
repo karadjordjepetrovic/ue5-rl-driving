@@ -182,6 +182,13 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Driving|Collisions")
 	bool bCarCollisions = false;
 
+	/** Per-step penalty for driving within Edge Margin of the off-track limit (grows to this value at the limit). 0 = off. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Collisions")
+	float EdgePenalty = -1.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Collisions", meta = (Units = "cm"))
+	float EdgeMargin = 150.0f;
+
 	/** Impact, contact, safe-distance and overtake rewards. Reward changes keep the network shape: you can resume training. */
 	UPROPERTY(EditAnywhere, Category = "Driving|Collisions")
 	FDrivingTrafficRewards TrafficRewards;

@@ -254,7 +254,7 @@ void ADrivingEvalManager::Tick(float DeltaSeconds)
 		const float Deviation = Track->GetDistanceFromTrack(Location);
 		const bool bFlipped = FVector::DotProduct(Car->GetActorUpVector(), FVector::UpVector) < 0.0f;
 
-		if (bFlipped || Deviation > OffTrackDistance)
+		if (bFlipped || Deviation > OffTrackDistance || Track->IsBelowTrack(Location))
 		{
 			{
 				const float D = Track->GetClosestDistance(Location);

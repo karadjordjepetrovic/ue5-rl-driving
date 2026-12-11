@@ -214,6 +214,29 @@ void UDrivingInteractor::ComputeLaneValues(const AActor& Car, TArray<float>& Out
 		const float CurvaturePerMetre = Angle / (2.0f * HalfWindow / 100.0f);
 		OutValues.Add(FMath::Clamp(CurvaturePerMetre * L.CurvatureScale, -5.0f, 5.0f));
 	}
+
+	if (L.bReportGrade)
+	{
+		// Road slope at each distance ahead: height change over the same 5 m window (+ = uphill).
+		for (int32 i = 0; i < L.GetNumCurvatures(); ++i)
+		{
+			const float D = D0 + i * L.CurvatureSpacing;
+			const float Rise = static_cast<float>(Track->GetLocationAtDistance(D + HalfWindow).Z - Track->GetLocationAtDistance(D - HalfWindow).Z);
+			OutValues.Add(FMath::Clamp(Rise / (2.0f * HalfWindow) * L.GradeScale, -5.0f, 5.0f));
+		}
+	}
+
+	if (L.bReportPolyline)
+	{
+		// Lane centre points ahead in the car's frame, in units of 10 m.
+		for (int32 i = 0; i < L.GetNumCurvatures(); ++i)
+		{
+			const FVector P = CarTransform.InverseTransformPositionNoScale(Track->GetLocationAtDistance(D0 + i * L.CurvatureSpacing));
+			OutValues.Add(FMath::Clamp(static_cast<float>(P.X) / 1000.0f, -10.0f, 10.0f));
+			OutValues.Add(FMath::Clamp(static_cast<float>(P.Y) / 1000.0f, -10.0f, 10.0f));
+			OutValues.Add(FMath::Clamp(static_cast<float>(P.Z) / 1000.0f, -10.0f, 10.0f));
+		}
+	}
 }
 
 void UDrivingInteractor::SpecifyAgentAction_Implementation(FLearningAgentsActionSchemaElement& OutActionSchemaElement, ULearningAgentsActionSchema* InActionSchema)

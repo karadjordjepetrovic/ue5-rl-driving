@@ -121,7 +121,19 @@ void URaySensorComponent::Scan()
 		R = FRayReading();
 
 		FHitResult Hit;
-		const bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_Visibility, Params);
+		bool bHit = false;
+		if (Settings.bDetectCars)
+		{
+			bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_Visibility, Params);
+		}
+		else
+		{
+			// Only the static/dynamic world: cars (Vehicle object type) are invisible.
+			FCollisionObjectQueryParams WorldOnly;
+			WorldOnly.AddObjectTypesToQuery(ECC_WorldStatic);
+			WorldOnly.AddObjectTypesToQuery(ECC_WorldDynamic);
+			bHit = World->LineTraceSingleByObjectType(Hit, Start, End, WorldOnly, Params);
+		}
 		const bool bDropped = Settings.DropoutChance > 0.0f && NoiseRng.FRand() < Settings.DropoutChance;
 
 		if (bHit && !bDropped)

@@ -42,6 +42,11 @@ const TArray<FTrackedCar>& UDrivingTrainingEnv::GetAllCars()
 
 float UDrivingTrainingEnv::TrafficReward(const ADrivingPawn& Car, int32 AgentId)
 {
+	if (!bTrafficRewardsEnabled)
+	{
+		return 0.0f;
+	}
+
 	const FDrivingTrafficRewards& R = TrafficRewards;
 	float Reward = 0.0f;
 
@@ -159,9 +164,17 @@ void UDrivingTrainingEnv::GatherAgentReward_Implementation(float& OutReward, con
 	const float OffTrackReward = ULearningAgentsRewards::MakeRewardOnLocationDifferenceAboveThreshold(
 		Location, Closest, OffTrackDistance, OffTrackPenalty);
 
-	const float FlipReward = (bTerminateWhenFlipped && IsFlipped(Car)) ? OffTrackPenalty : 0.0f;
+	// Keep a margin from the off-track limit: a racing line that uses every last centimetre fails by a hand's width.
+	float EdgeReward = 0.0f;
+	if (EdgePenalty != 0.0f && EdgeMargin > 0.0f)
+	{
+		const float Deviation = static_cast<float>(FVector::Dist(Location, Closest));
+		EdgeReward = EdgePenalty * FMath::Clamp((Deviation - (OffTrackDistance - EdgeMargin)) / EdgeMargin, 0.0f, 1.0f);
+	}
 
-	OutReward = SpeedReward + OffTrackReward + FlipReward + ComfortReward + TrafficReward(*Car, AgentId);
+	const float FlipReward = ((bTerminateWhenFlipped && IsFlipped(Car)) || Track->IsBelowTrack(Location)) ? OffTrackPenalty : 0.0f;
+
+	OutReward = SpeedReward + OffTrackReward + EdgeReward + FlipReward + ComfortReward + TrafficReward(*Car, AgentId);
 }
 
 void UDrivingTrainingEnv::GatherAgentCompletion_Implementation(ELearningAgentsCompletion& OutCompletion, const int32 AgentId)
@@ -180,6 +193,13 @@ void UDrivingTrainingEnv::GatherAgentCompletion_Implementation(ELearningAgentsCo
 	// Termination, not truncation: the critic must not bootstrap future speed reward after leaving the track.
 	OutCompletion = ULearningAgentsCompletions::MakeCompletionOnLocationDifferenceAboveThreshold(
 		Location, Closest, OffTrackDistance, ELearningAgentsCompletion::Termination);
+
+	if (OutCompletion == ELearningAgentsCompletion::Running && Track->IsBelowTrack(Location))
+	{
+		// Fell through the ground (it can sit a few metres under the road, inside the off-track distance).
+		OutCompletion = ELearningAgentsCompletion::Termination;
+		++NumFellThrough;
+	}
 
 	if (OutCompletion == ELearningAgentsCompletion::Running && bTerminateWhenFlipped && IsFlipped(Car))
 	{

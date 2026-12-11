@@ -159,6 +159,10 @@ void ADrivingTrainingManager::BeginPlay()
 		TrainingEnv->SetSeed(Seed);
 		TrainingEnv->Traffic = Traffic;
 		TrainingEnv->TrafficRewards = TrafficRewards;
+		TrainingEnv->EdgePenalty = EdgePenalty;
+		TrainingEnv->EdgeMargin = EdgeMargin;
+		// Curriculum stage 1 (collisions off): cars pass through each other, so car penalties would punish the invisible.
+		TrainingEnv->bTrafficRewardsEnabled = bCarCollisions;
 		TrainingEnv->bRandomSpeedLimits = bRandomSpeedLimits;
 		TrainingEnv->SpeedLimitMinKmh = SpeedLimitMinKmh;
 		TrainingEnv->SpeedLimitMaxKmh = SpeedLimitMaxKmh;
@@ -323,9 +327,9 @@ void ADrivingTrainingManager::Tick(float DeltaSeconds)
 				TrainingEnv->NumResets, TrainingEnv->NumTerminations, TrainingEnv->NumFlips, Traffic->GetNumRespawns());
 			if (bUseRaySensor && Interactor->DiagScans > 0)
 			{
-				UE_LOG(LogDrivingRL, Display, TEXT("Ray sensor: %.1f%% of rays hit a car, %.1f%% of scans see a car within 20 m ahead | stuck-contact terminations so far %d | tailgating steps so far %d"),
+				UE_LOG(LogDrivingRL, Display, TEXT("Ray sensor: %.1f%% of rays hit a car, %.1f%% of scans see a car within 20 m ahead | stuck-contact terminations so far %d | tailgating steps so far %d | fell through ground so far %d"),
 					100.0 * Interactor->DiagCarRays / FMath::Max<int64>(1, Interactor->DiagRays),
-					100.0 * Interactor->DiagScansSeeingCarAhead / Interactor->DiagScans, TrainingEnv->NumStuckContacts, TrainingEnv->NumTailgatingSteps);
+					100.0 * Interactor->DiagScansSeeingCarAhead / Interactor->DiagScans, TrainingEnv->NumStuckContacts, TrainingEnv->NumTailgatingSteps, TrainingEnv->NumFellThrough);
 				Interactor->DiagRays = Interactor->DiagCarRays = Interactor->DiagScans = Interactor->DiagScansSeeingCarAhead = 0;
 			}
 
@@ -346,7 +350,7 @@ void ADrivingTrainingManager::Tick(float DeltaSeconds)
 		for (ADrivingPawn* Car : Cars)
 		{
 			const bool bFlipped = Car && FVector::DotProduct(Car->GetActorUpVector(), FVector::UpVector) < 0.0f;
-			if (Car && (bFlipped || Track->GetDistanceFromTrack(Car->GetActorLocation()) > InferenceOffTrackDistance))
+			if (Car && (bFlipped || Track->IsBelowTrack(Car->GetActorLocation()) || Track->GetDistanceFromTrack(Car->GetActorLocation()) > InferenceOffTrackDistance))
 			{
 				Car->ResetToTransform(FindSpawnTransform(Car));
 			}
@@ -556,7 +560,7 @@ void ADrivingTrainingManager::RespawnLostCars()
 	for (ADrivingPawn* Car : Cars)
 	{
 		const bool bFlipped = Car && FVector::DotProduct(Car->GetActorUpVector(), FVector::UpVector) < 0.0f;
-		if (Car && (bFlipped || Track->GetDistanceFromTrack(Car->GetActorLocation()) > InferenceOffTrackDistance))
+		if (Car && (bFlipped || Track->IsBelowTrack(Car->GetActorLocation()) || Track->GetDistanceFromTrack(Car->GetActorLocation()) > InferenceOffTrackDistance))
 		{
 			Car->ResetToTransform(FindSpawnTransform(Car));
 		}

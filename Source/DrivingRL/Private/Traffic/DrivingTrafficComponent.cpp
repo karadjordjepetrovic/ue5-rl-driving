@@ -110,7 +110,7 @@ void UDrivingTrafficComponent::UpdateTraffic(float DeltaSeconds)
 		StuckTimers[i] = FMath::Abs(Car->GetForwardSpeed()) < StuckSpeed ? StuckTimers[i] + DeltaSeconds : 0.0f;
 
 		const bool bFlipped = FVector::DotProduct(Car->GetActorUpVector(), FVector::UpVector) < 0.0f;
-		const bool bOffTrack = Track->GetDistanceFromTrack(Car->GetActorLocation()) > OffTrackDistance;
+		const bool bOffTrack = Track->GetDistanceFromTrack(Car->GetActorLocation()) > OffTrackDistance || Track->IsBelowTrack(Car->GetActorLocation());
 		if (bFlipped || bOffTrack || StuckTimers[i] > StuckTime)
 		{
 			Car->ResetToTransform(FindClearTransform(Car));

@@ -34,10 +34,29 @@ struct DRIVINGRL_API FLaneSensorSettings
 	UPROPERTY(EditAnywhere, Category = "Lane")
 	float CurvatureScale = 50.0f;
 
+	/**
+	 * Also report the road's slope (grade: height change per metre) at each curvature distance, so the car sees
+	 * crests, dips and climbs ahead like the old track samples did. Adds one value per curvature reading.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Lane")
+	bool bReportGrade = false;
+
+	/** Grade is multiplied by this before going into the network (10% slope -> 1.0). */
+	UPROPERTY(EditAnywhere, Category = "Lane", meta = (EditCondition = "bReportGrade"))
+	float GradeScale = 10.0f;
+
+	/**
+	 * Also report the lane centre as points ahead in the car's own frame (forward, sideways, height; every
+	 * CurvatureSpacing up to Range) -- the polyline a camera lane detector outputs. Gives the policy the road's
+	 * shape directly instead of only its curvature. Adds 3 values per reading.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Lane")
+	bool bReportPolyline = false;
+
 	int32 GetNumCurvatures() const { return FMath::FloorToInt(Range / FMath::Max(CurvatureSpacing, 1.0f) + 0.5f) + 1; }
 
-	/** offset, sin/cos heading error, left edge, right edge, curvatures. */
-	int32 GetNumValues() const { return 5 + GetNumCurvatures(); }
+	/** offset, sin/cos heading error, left edge, right edge, curvatures (+ grades) (+ polyline points). */
+	int32 GetNumValues() const { return 5 + GetNumCurvatures() * ((bReportGrade ? 2 : 1) + (bReportPolyline ? 3 : 0)); }
 };
 
 /**

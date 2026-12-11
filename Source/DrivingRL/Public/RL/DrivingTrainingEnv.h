@@ -139,6 +139,13 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Rewards")
 	float OffTrackPenalty = -10.0f;
 
+	/** Penalty per step that grows from 0 to EdgePenalty as the car goes from (OffTrackDistance - EdgeMargin) to OffTrackDistance. 0 = off. */
+	UPROPERTY(EditAnywhere, Category = "Rewards")
+	float EdgePenalty = 0.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Rewards", meta = (Units = "cm"))
+	float EdgeMargin = 150.0f;
+
 	UPROPERTY(EditAnywhere, Category = "Reset", meta = (Units = "cm"))
 	float MinSpawnSeparation = 1500.0f;
 
@@ -164,6 +171,9 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Rewards")
 	FDrivingTrafficRewards TrafficRewards;
 
+	/** false = skip all car-related rewards (impact, contact, distance, tailgating, overtakes). Set off when car collisions are off. */
+	bool bTrafficRewardsEnabled = true;
+
 	bool IsFlipped(const AActor* Car) const;
 
 	void SetSeed(int32 Seed) { Rng.Initialize(Seed); }
@@ -173,6 +183,7 @@ public:
 	int32 NumTerminations = 0;
 	int32 NumFlips = 0;
 	int32 NumHardCrashes = 0;
+	int32 NumFellThrough = 0;
 	int32 NumCleanOvertakes = 0;
 	int32 NumDirtyOvertakes = 0;
 	int32 NumContactSteps = 0;

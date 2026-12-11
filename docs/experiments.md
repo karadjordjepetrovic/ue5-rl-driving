@@ -2,6 +2,34 @@
 
 One entry per run. Newest first.
 
+## #20 — Curriculum stage 1: driving alone with sensor-style inputs (V8 → V8a → V8a2) (2026-12-11)
+
+Idea: learn clean, fast driving first (no other cars, collisions off, rays don't see cars, car-related rewards off), then add traffic in stage 2 from the same weights.
+
+Fixes made on the way:
+- **Respawn inside the terrain:** respawns are jittered up to 6 m sideways but used the centre-line height, so on slopes cars spawned inside the hill and fell through the world, then sat a few metres under the road (closer than the 8 m off-track distance) until the episode timed out. Respawns now trace down to the ground; a car > 5 m below the road ends its episode (training, eval, infer, record, traffic).
+- **Lane sensor too abstract:** curvature (+ grade) at distances ahead only tells how sharply the road bends, not where it goes. Added **Report Polyline**: the lane centre as points (forward, sideways, height) every 5 m to 80 m in the car's frame — the format of a camera lane detector.
+- **Edge distance mismatch:** the lane sensor reported edges at 10.8 m (the real road) while episodes end at 8 m. Road Half Width set to 800. (A test with 700 showed the policy hardly uses this input.)
+- **Edge-margin penalty:** per step, 0 → −1 over the last 1.5 m before the 8 m limit.
+
+| Run | Lane sensor | Training | Eval: off-tracks (10 min, 24 cars) | Flying laps | Notes |
+|---|---|---|---|---|---|
+| V8 | curvature + grade, 80 m / 5 m (117 inputs) | 4.4 h, return ~188 | 815 (every ~8 s) | 0 | runs wide out of corners at ~125 km/h |
+| V8a | + polyline, Road Half Width 800 (168 inputs) | 2.5 h, return ~255–275 (learns ~10x faster) | 662 (every ~21 s; 63% at 280–300 m) | 0 | misses the limit by 10–20 cm: racing on the edge |
+| **V8a2** | as V8a | +1.5 h from V8a with edge-margin penalty | **2** (both within 8 s of the first start) | **120** (all done in 3.2 min) | |
+
+**V8a2 vs B60 (the map-based driver, #9), both alone, no speed limits, same eval:**
+
+| Driver | Inputs | Best | Mean | Std | Off-tracks | Max dev | Speed | Steer change |
+|---|---|---|---|---|---|---|---|---|
+| B60 | map: 13 centre-line samples to 60 m + velocity (81) | 29.30 s | 29.52 s | 0.08 s | 3 | 751 cm | 104.7 km/h | 0.044 |
+| **V8a2** | lane sensor (polyline + curvature + grade to 80 m) + ego state + droplet LiDAR (168) | 30.10 s | 30.29 s | 0.11 s | 2 | **543 cm** | **106.4 km/h** | **0.042** |
+
+Findings:
+- **The sensor-style driver now matches the map-based one:** 0.8 s per lap slower, as consistent, as clean, smoother steering, and it keeps a 2.5 m margin to the off-track limit that B60 didn't.
+- **What made the difference:** giving the lane's *shape* (points), not just its curvature; and a reward for keeping a margin. Both were needed: polyline alone cut off-tracks only 815 → 662 because the remaining failures were 10–20 cm misses.
+- Next: stage 2 — the same weights with collisions, car-detecting rays, traffic and speed limits (V8b), compared with v7 on the speed-spread test.
+
 ## #19 — IL1ft: PPO fine-tune starting from the clone (2026-12-10/11)
 
 - **Start:** the IL1 clone (#18). PPO with the v7 observations; 16 agents, 4 traffic, speed limits **off** (same as the recording). Reinitialize Networks off, Reinitialize Critic on.

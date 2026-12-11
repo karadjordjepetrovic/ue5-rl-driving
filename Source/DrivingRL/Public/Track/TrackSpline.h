@@ -35,6 +35,9 @@ public:
 	/** 3D distance from a world location to the closest spline point (tutorial's off-track measure). */
 	float GetDistanceFromTrack(const FVector& WorldLocation) const;
 
+	/** true if the location is more than Depth below the closest centre-line point (car fell through the ground). */
+	bool IsBelowTrack(const FVector& WorldLocation, float Depth = 500.0f) const;
+
 	FVector GetLocationAtDistance(float Distance) const;
 	FVector GetDirectionAtDistance(float Distance) const;
 
