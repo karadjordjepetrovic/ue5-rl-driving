@@ -42,6 +42,7 @@ ADrivingPawn::ADrivingPawn()
 	Body->SetNotifyRigidBodyCollision(true); // hit events, for car-to-car contact tracking
 
 	RaySensor = CreateDefaultSubobject<URaySensorComponent>(TEXT("RaySensor"));
+	TeacherRaySensor = CreateDefaultSubobject<URaySensorComponent>(TEXT("TeacherRaySensor"));
 
 	// Visible meshes, attached like in BP_SportsCar_Pawn. Purely visual: no collision.
 	auto MakeVisual = [this, Body](const TCHAR* Name, UStaticMesh* InMesh, FName Bone, const FRotator& Rotation)

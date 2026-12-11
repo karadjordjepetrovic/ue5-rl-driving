@@ -7,6 +7,9 @@
 #include "LearningAgentsPPOTrainer.h"
 #include "LearningAgentsTrainer.h"
 #include "LearningAgentsCommunicator.h"
+#include "LearningAgentsImitationTrainer.h"
+#include "LearningAgentsRecorder.h"
+#include "Baseline/PurePursuit.h"
 #include "Sensors/RaySensorComponent.h"
 #include "RL/DrivingInteractor.h"
 #include "RL/DrivingTrainingEnv.h"
@@ -19,6 +22,8 @@ class ULearningAgentsNeuralNetwork;
 class UDrivingInteractor;
 class UDrivingTrainingEnv;
 class UDrivingTrafficComponent;
+class ULearningAgentsRecording;
+class UDrivingRecordController;
 
 UENUM()
 enum class EDrivingMode : uint8
@@ -29,6 +34,64 @@ enum class EDrivingMode : uint8
 	Infer,
 	/** Do nothing (e.g. while a DrivingEvalManager runs in the same level). */
 	Disabled,
+	/** Imitation learning, step 1: someone else drives (Record Driver), the student's observations + those controls go into the Recording asset. */
+	Record,
+	/** Imitation learning, step 2: train the student networks on the Recording asset (behaviour cloning). No cars. */
+	Clone,
+};
+
+UENUM()
+enum class EDrivingRecordDriver : uint8
+{
+	/** A trained policy with its own observations (Teacher settings), e.g. the map-based TTR3. */
+	Teacher,
+	/** The scripted pure-pursuit controller (Record Baseline Controller). */
+	Baseline,
+};
+
+/** The policy that drives while recording. Its observations must match how ITS networks were trained. */
+USTRUCT(BlueprintType)
+struct DRIVINGRL_API FDrivingTeacherSettings
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	TObjectPtr<ULearningAgentsNeuralNetwork> EncoderNetwork;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	TObjectPtr<ULearningAgentsNeuralNetwork> PolicyNetwork;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	TObjectPtr<ULearningAgentsNeuralNetwork> DecoderNetwork;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	bool bUseLookahead = true;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher", meta = (EditCondition = "bUseLookahead"))
+	float LookaheadHorizon = 6000.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher", meta = (EditCondition = "bUseLookahead"))
+	float LookaheadSpacing = 500.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	bool bUseLaneSensor = false;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher", meta = (EditCondition = "bUseLaneSensor"))
+	FLaneSensorSettings LaneSensor;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	bool bUseEgoState = false;
+
+	/** The teacher reads the car's second ray sensor, so its layout can differ from the student's (TTR3: 36-ray ring). */
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	bool bUseRaySensor = true;
+
+	UPROPERTY(EditAnywhere, Category = "Teacher", meta = (EditCondition = "bUseRaySensor"))
+	FRaySensorSettings RaySensor;
+
+	/** Memory must match the teacher's training (TTR3: NoMemoryCell). */
+	UPROPERTY(EditAnywhere, Category = "Teacher")
+	FLearningAgentsPolicySettings PolicySettings;
 };
 
 /**
@@ -159,6 +222,39 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Driving|Networks")
 	bool bReinitializeNetworks = true;
 
+	/** Train: start the critic from random weights even when resuming (needed after Clone, which trains no critic). */
+	UPROPERTY(EditAnywhere, Category = "Driving|Networks")
+	bool bReinitializeCritic = false;
+
+	// --- Imitation learning (Record / Clone modes)
+
+	/** Recording asset (Misc > Data Asset > LearningAgentsRecording). Record writes it, Clone reads it. Save it after recording. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	TObjectPtr<ULearningAgentsRecording> Recording;
+
+	/** Record: true = start a new recording (overwrites the asset's contents), false = add to what is already in it. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	bool bReinitializeRecording = true;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	EDrivingRecordDriver RecordDriver = EDrivingRecordDriver::Teacher;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	FDrivingTeacherSettings Teacher;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	FPurePursuitSettings RecordBaselineController;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	FLearningAgentsImitationTrainerSettings ImitationSettings;
+
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	FLearningAgentsImitationTrainerTrainingSettings ImitationTrainingSettings;
+
+	/** Behaviour cloning trainer script (learning_core.train_behavior_cloning). */
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
+	FLearningAgentsTrainerProcessSettings CloneProcessSettings;
+
 	// --- Settings structs: defaults already equal the tutorial's values.
 
 	UPROPERTY(EditAnywhere, Category = "Driving|Settings")
@@ -207,6 +303,34 @@ private:
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<ADrivingPawn>> Cars;
+
+	// Imitation learning
+	UPROPERTY(VisibleAnywhere, Category = "Driving")
+	TObjectPtr<ULearningAgentsManager> TeacherManager;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UDrivingInteractor> TeacherInteractor;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULearningAgentsPolicy> TeacherPolicy;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULearningAgentsRecorder> Recorder;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UDrivingRecordController> RecordController;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULearningAgentsImitationTrainer> ImitationTrainer;
+
+	int64 RecordedSteps = 0;
+	bool bCloneStarted = false;
+	bool bCloneDone = false;
+
+	bool SetupTeacher();
+	void TickRecord();
+	void TickClone();
+	void RespawnLostCars();
 
 	FRandomStream SpawnRng;
 	double LastStatsTime = 0.0;

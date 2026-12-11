@@ -2,6 +2,48 @@
 
 One entry per run. Newest first.
 
+## #19 — IL1ft: PPO fine-tune starting from the clone (2026-12-10/11)
+
+- **Start:** the IL1 clone (#18). PPO with the v7 observations; 16 agents, 4 traffic, speed limits **off** (same as the recording). Reinitialize Networks off, Reinitialize Critic on.
+- **Attempts:**
+  1. Default PPO settings: return 81 → ~129 by iteration ~1,000 (episodes ~110 → ~270 steps), then **collapsed** to ~40 with ~55-step episodes and never recovered.
+  2. Gentler settings (policy LR 0.00002, epsilon clip 0.1, grad clipping, critic warmup 500): started already damaged (~34) and crept to ~85.
+  3. Same with LR 0.00005: dropped below 0 within 100 iterations.
+  - **Cause of 2 and 3:** in Learning Agents 5.8 *Critic Warmup Iterations* runs N × 25 critic updates on the first batch, and they also update the **encoder shared with the policy** — 500 warmup iterations overwrite the clone's features before PPO starts. Use 0 (or the default 8) when fine-tuning a cloned policy.
+  4. **Final run:** warmup 0, policy LR 0.00005, epsilon clip 0.1, grad clipping 0.5, overnight (~9,000 iterations). Return 26 → peak ~76 at iteration ~2,400, then slowly **declined** to ~50; episodes stayed at ~70–90 steps.
+- **Eval `IL1ft_speeds`:** same test as #12–#18 (24 cars, speeds spread 70–160 km/h, no traffic, 10 min).
+
+| Run | Flying laps | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty |
+|---|---|---|---|---|---|
+| v7 (#17, RL from scratch) | 239 | 87 | 138 (69) | 0.41 | 192 / 15 |
+| IL1 clone (#18) | 0 | 1948 + 13 flips | 951 (476) | 3.78 | 486 / 214 |
+| **IL1ft (clone + PPO)** | **0** | **2105 + 8 flips** | 917 (460) | 3.43 | 303 / 123 |
+
+Findings:
+- **Clone + PPO did not work here:** no better than the pure clone and far behind PPO from scratch (v7). Cars still leave the track every ~7 s (mean time since respawn 6.8 s); hotspots everywhere (20–80 m, 360–380 m, 840–860 m).
+- **Likely reasons:**
+  - *Imitation gap:* the teacher drives from information the student doesn't have (exact centre line 60 m ahead, including height). From the lane sensor and short rays the student often can't tell *why* the teacher turned or braked, so the labels are partly unpredictable and the clone learns an average that fails.
+  - *No recoveries:* the clone starts in a "leave the track every few seconds" regime. Short episodes give PPO little useful signal, and the small learning rate needed to avoid collapse keeps it stuck there.
+  - Trained without speed limits, evaluated with them.
+- **Lesson for imitation learning in this project:** a teacher must decide from information the student can also observe (or the student needs DAgger-style corrections on its own states). Human demonstrations have the same issue only if humans see more than the sensors.
+- **Current best policy remains v7** (`DA_DrivingV7_*`).
+
+## #18 — IL1: behaviour cloning from the TTR3 teacher (2026-12-10)
+
+- **Recording `REC_TeacherTTR3`:** TTR3 (60 m map + 36-ray ring, no memory) drives; the student's observations (lane sensor, ego state, droplet LiDAR 24 rays — same as v7) and the teacher's applied controls are recorded. 16 cars, 4 traffic, speed limits off, ~30 min (~7.6 car-hours, ~270k samples). (A first recording with the student's lane sensor off was discarded.)
+- **Cloning:** Window 1, batch 1024, 10,000 iterations (~6 min on GPU). loss/dist −1.6 → −2.3, flat from ~6,000 iterations. Ends with a harmless "Error receiving encoder … Training completed" race.
+- **Eval `IL1_clone_speeds`:** same test as #12–#17 (24 cars, speeds spread 70–160 km/h, no traffic, 10 min).
+
+| Run | Flying laps | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty |
+|---|---|---|---|---|---|
+| v7 (#17, RL) | 239 | 87 | 138 (69) | 0.41 | 192 / 15 |
+| **IL1 clone (imitation only)** | **0** | **1948 + 13 flips** | 951 (476) | 3.78 | 486 / 214 |
+
+Findings:
+- **The pure clone can't finish a lap** — the textbook failure of behaviour cloning ("compounding errors"): the teacher never makes mistakes, so the recording contains no recoveries; the clone's small errors take it to places it has never seen, and it leaves the track.
+- It was also tested outside its data: recorded without speed limits, 16 cars; evaluated with limits 70–160 km/h and 24 cars.
+- Next: (E) PPO fine-tune starting from the clone; (G) DAgger — the student drives while the teacher labels what it should have done, so the recording contains recoveries.
+
 ## #17 — v7: droplet LiDAR, 24 rays (2026-12-09)
 
 - **Setup:** as v6 (#16) but the ray sensor is the **droplet** pattern: 20 rays every 18 degrees plus 4 extra at +-9 and +-27 degrees; lengths from a teardrop (60 m ahead, 50 m at 18, 28.6 m at 36, 5 m to the sides, 10 m back). Rays start at the car centre. 89 inputs. From scratch, ~8 h.

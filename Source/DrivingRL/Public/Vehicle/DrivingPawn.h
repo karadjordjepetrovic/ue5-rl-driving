@@ -72,6 +72,9 @@ public:
 
 	URaySensorComponent* GetRaySensor() const { return RaySensor; }
 
+	/** Second sensor, used by a teacher policy while recording (it may use a different ray layout than the student). */
+	URaySensorComponent* GetTeacherRaySensor() const { return TeacherRaySensor; }
+
 	// --- Car-to-car collisions
 
 	/** true = cars collide with each other, false = they pass through (tutorial). */
@@ -108,6 +111,9 @@ protected:
 
 	UPROPERTY(VisibleAnywhere, Category = "Sensors")
 	TObjectPtr<URaySensorComponent> RaySensor;
+
+	UPROPERTY(VisibleAnywhere, Category = "Sensors")
+	TObjectPtr<URaySensorComponent> TeacherRaySensor;
 
 	// Visuals: the skeletal mesh only carries physics and wheel bones;
 	// the visible car is these static meshes (same as the template Blueprint).

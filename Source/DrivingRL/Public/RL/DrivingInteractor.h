@@ -110,6 +110,9 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseRaySensor"))
 	FRaySensorSettings RaySettings;
 
+	/** Read the car's TeacherRaySensor instead of its RaySensor (teacher interactor while recording). */
+	bool bUseTeacherRaySensor = false;
+
 	/** Diagnostics: is the sensor actually seeing cars? Reset by the manager after logging. */
 	int64 DiagRays = 0;
 	int64 DiagCarRays = 0;

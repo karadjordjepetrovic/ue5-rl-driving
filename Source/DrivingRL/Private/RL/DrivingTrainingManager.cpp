@@ -4,10 +4,12 @@
 #include "Vehicle/DrivingPawn.h"
 #include "Track/TrackSpline.h"
 #include "Traffic/DrivingTrafficComponent.h"
+#include "RL/DrivingRecordController.h"
 #include "DrivingRL.h"
 
 #include "LearningAgentsManager.h"
 #include "LearningAgentsNeuralNetwork.h"
+#include "LearningAgentsRecording.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
@@ -22,6 +24,18 @@ ADrivingTrainingManager::ADrivingTrainingManager()
 
 	AgentManager = CreateDefaultSubobject<ULearningAgentsManager>(TEXT("LearningAgentsManager"));
 	Traffic = CreateDefaultSubobject<UDrivingTrafficComponent>(TEXT("Traffic"));
+	TeacherManager = CreateDefaultSubobject<ULearningAgentsManager>(TEXT("TeacherManager"));
+
+	// Imitation learning defaults: TTR3-style teacher (60 m look-ahead + 36-ray ring, no memory).
+	Teacher.PolicySettings.MemoryCell = ELearningAgentsMemoryCell::NoMemoryCell;
+	CloneProcessSettings.TrainerFileName = TEXT("learning_core.train_behavior_cloning");
+	CloneProcessSettings.TaskName = TEXT("DrivingClone");
+	// Our policies have no memory, so train on single steps (Window 1) with big batches.
+	// The default Window of 64 replays 64 steps per sample for the memory cell and runs ~1 s per iteration.
+	ImitationTrainingSettings.Hyperparameters.Window = 1;
+	ImitationTrainingSettings.Hyperparameters.BatchSize = 1024;
+	ImitationTrainingSettings.Hyperparameters.NumberOfIterations = 10000;
+	ImitationSettings.TrainerCommunicationTimeout = 60.0f;
 
 	// 5.8 defaults the trainer script to behavior cloning; PPO needs its own module.
 	TrainerProcessSettings.TrainerFileName = TEXT("learning_core.train_ppo");
@@ -78,24 +92,57 @@ void ADrivingTrainingManager::BeginPlay()
 
 	// 3. Policy (encoder + policy + decoder) and critic.
 	// Inference always loads the saved weights; only training may start from scratch.
-	const bool bReinit = (Mode == EDrivingMode::Train) && bReinitializeNetworks;
+	const bool bReinit = (Mode == EDrivingMode::Train || Mode == EDrivingMode::Clone) && bReinitializeNetworks;
 	if (Mode == EDrivingMode::Infer && (!EncoderNetwork || !PolicyNetwork || !DecoderNetwork))
 	{
 		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: Infer mode needs the trained Encoder/Policy/Decoder network assets."));
 		SetActorTickEnabled(false);
 		return;
 	}
-
-	Policy = ULearningAgentsPolicy::MakePolicy(
-		ManagerRef, InteractorRef, ULearningAgentsPolicy::StaticClass(), TEXT("DrivingPolicy"),
-		EncoderNetwork, PolicyNetwork, DecoderNetwork,
-		bReinit, bReinit, bReinit,
-		PolicySettings, Seed);
-
-	if (!Policy)
+	if ((Mode == EDrivingMode::Record || Mode == EDrivingMode::Clone) && !Recording)
 	{
-		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: MakePolicy failed, see LogLearning."));
+		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: %s mode needs a Recording asset (Misc > Data Asset > LearningAgentsRecording)."),
+			Mode == EDrivingMode::Record ? TEXT("Record") : TEXT("Clone"));
 		SetActorTickEnabled(false);
+		return;
+	}
+
+	if (Mode != EDrivingMode::Record)
+	{
+		Policy = ULearningAgentsPolicy::MakePolicy(
+			ManagerRef, InteractorRef, ULearningAgentsPolicy::StaticClass(), TEXT("DrivingPolicy"),
+			EncoderNetwork, PolicyNetwork, DecoderNetwork,
+			bReinit, bReinit, bReinit,
+			PolicySettings, Seed);
+
+		if (!Policy)
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: MakePolicy failed, see LogLearning."));
+			SetActorTickEnabled(false);
+			return;
+		}
+	}
+
+	// Clone: behaviour cloning from the recording; no cars, no rewards.
+	if (Mode == EDrivingMode::Clone)
+	{
+		const FLearningAgentsCommunicator Communicator =
+			ULearningAgentsCommunicatorLibrary::MakeSharedMemoryTrainingProcess(CloneProcessSettings, SharedMemorySettings);
+		ULearningAgentsPolicy* PolicyRef = Policy;
+		ImitationTrainer = ULearningAgentsImitationTrainer::MakeImitationTrainer(
+			ManagerRef, InteractorRef, PolicyRef, Communicator, ULearningAgentsImitationTrainer::StaticClass(), TEXT("DrivingImitationTrainer"));
+		if (!ImitationTrainer)
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: imitation trainer setup failed, see LogLearning."));
+			SetActorTickEnabled(false);
+			return;
+		}
+		UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: CLONE from recording '%s' (%d records), %d iterations, networks %s. Lane sensor %s, ego state %s, rays %s (%d)."),
+			*Recording->GetName(), Recording->Records.Num(), ImitationTrainingSettings.Hyperparameters.NumberOfIterations,
+			bReinit ? TEXT("reinitialized") : TEXT("continued"),
+			bUseLaneSensor ? TEXT("ON") : TEXT("off"), bUseEgoState ? TEXT("ON") : TEXT("off"),
+			bUseRaySensor ? TEXT("ON") : TEXT("off"), bUseRaySensor ? RaySensor.GetNumRays() : 0);
+		bReady = true;
 		return;
 	}
 
@@ -104,7 +151,7 @@ void ADrivingTrainingManager::BeginPlay()
 		ULearningAgentsPolicy* PolicyRef = Policy;
 		Critic = ULearningAgentsCritic::MakeCritic(
 			ManagerRef, InteractorRef, PolicyRef, ULearningAgentsCritic::StaticClass(), TEXT("DrivingCritic"),
-			CriticNetwork, bReinit, CriticSettings, Seed);
+			CriticNetwork, bReinit || bReinitializeCritic, CriticSettings, Seed);
 
 		// 4. Training environment: rewards, completions, resets.
 		TrainingEnv = NewObject<UDrivingTrainingEnv>(AgentManager, TEXT("DrivingTrainingEnv"));
@@ -174,8 +221,44 @@ void ADrivingTrainingManager::BeginPlay()
 		Traffic->SpawnTraffic(Track, CarClass, AgentCars, bCarCollisions, Seed + 1000);
 	}
 
+	// 8. Record: the driver (teacher policy or script), the recording controller and the recorder.
+	if (Mode == EDrivingMode::Record)
+	{
+		if (RecordDriver == EDrivingRecordDriver::Teacher)
+		{
+			if (!SetupTeacher())
+			{
+				SetActorTickEnabled(false);
+				return;
+			}
+		}
+		else
+		{
+			for (ADrivingPawn* Car : Cars)
+			{
+				Car->SetAutopilot(Track, RecordBaselineController);
+			}
+		}
+
+		RecordController = Cast<UDrivingRecordController>(ULearningAgentsController::MakeController(
+			ManagerRef, InteractorRef, UDrivingRecordController::StaticClass(), TEXT("DrivingRecordController")));
+		Recorder = ULearningAgentsRecorder::MakeRecorder(
+			ManagerRef, InteractorRef, ULearningAgentsRecorder::StaticClass(), TEXT("DrivingRecorder"),
+			FLearningAgentsRecorderPathSettings(), Recording, bReinitializeRecording);
+		if (!RecordController || !Recorder)
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: recorder or controller setup failed, see LogLearning."));
+			SetActorTickEnabled(false);
+			return;
+		}
+		Recorder->BeginRecording();
+		UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: RECORD into '%s' (%s), driver %s, %d cars. Stop Play to save the recording, then Save All."),
+			*Recording->GetName(), bReinitializeRecording ? TEXT("new") : TEXT("appending"),
+			RecordDriver == EDrivingRecordDriver::Teacher ? TEXT("TEACHER policy") : TEXT("BASELINE script"), Cars.Num());
+	}
+
 	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations (%d look-ahead samples to %.0f m), memory %s, track %.0f m, lane sensor %s, ego state %s, rays %s (%s, %d rays), car collisions %s, traffic %d, speed limits %s"),
-		Mode == EDrivingMode::Train ? TEXT("TRAIN") : TEXT("INFER"),
+		Mode == EDrivingMode::Train ? TEXT("TRAIN") : (Mode == EDrivingMode::Record ? TEXT("RECORD") : TEXT("INFER")),
 		Cars.Num(), bUseLookahead ? TEXT("B (look-ahead)") : TEXT("A (tutorial)"),
 		bUseLookahead ? Interactor->LookaheadDistances.Num() : 0, bUseLookahead ? LookaheadHorizon / 100.0f : 0.0f,
 		PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? TEXT("OFF") : TEXT("on"),
@@ -199,6 +282,17 @@ void ADrivingTrainingManager::Tick(float DeltaSeconds)
 
 	if (!bReady)
 	{
+		return;
+	}
+
+	if (Mode == EDrivingMode::Clone)
+	{
+		TickClone();
+		return;
+	}
+	if (Mode == EDrivingMode::Record)
+	{
+		TickRecord();
 		return;
 	}
 
@@ -264,6 +358,18 @@ void ADrivingTrainingManager::Tick(float DeltaSeconds)
 
 void ADrivingTrainingManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (Recorder && Recorder->IsRecording())
+	{
+		Recorder->EndRecording();
+		const float Hours = RecordedSteps * DecisionInterval / 3600.0f;
+		UE_LOG(LogDrivingRL, Display, TEXT("Recording stopped: %lld decision steps (%.2f car-hours of driving), '%s' now has %d records. SAVE the recording asset (Save All) to keep it."),
+			RecordedSteps, Hours, *Recording->GetName(), Recording->Records.Num());
+		Recording->MarkPackageDirty();
+	}
+	if (ImitationTrainer && bCloneStarted && !bCloneDone)
+	{
+		UE_LOG(LogDrivingRL, Warning, TEXT("Cloning stopped before the last iteration. The network assets hold the latest weights received; Save All to keep them."));
+	}
 	if (TrainingEnv)
 	{
 		UE_LOG(LogDrivingRL, Display, TEXT("Training stopped: %d episode resets, %d off-track terminations. Save the network assets to keep the weights."),
@@ -326,6 +432,133 @@ void ADrivingTrainingManager::ViewFirstCar()
 		if (Cars.Num() > 0 && Cars[0])
 		{
 			PC->SetViewTargetWithBlend(Cars[0]);
+		}
+	}
+}
+
+bool ADrivingTrainingManager::SetupTeacher()
+{
+	if (!Teacher.EncoderNetwork || !Teacher.PolicyNetwork || !Teacher.DecoderNetwork)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: Record with the Teacher driver needs the teacher's Encoder/Policy/Decoder networks (Imitation > Teacher)."));
+		return false;
+	}
+
+	TeacherManager->SetMaxAgentNum(NumAgents);
+	ULearningAgentsManager* TeacherManagerRef = TeacherManager;
+
+	TeacherInteractor = NewObject<UDrivingInteractor>(TeacherManager, TEXT("TeacherInteractor"));
+	TeacherInteractor->Track = Track;
+	TeacherInteractor->bUseLookahead = Teacher.bUseLookahead;
+	TeacherInteractor->SetLookahead(Teacher.LookaheadHorizon, Teacher.LookaheadSpacing);
+	TeacherInteractor->bUseLaneSensor = Teacher.bUseLaneSensor;
+	TeacherInteractor->LaneSettings = Teacher.LaneSensor;
+	TeacherInteractor->bUseEgoState = Teacher.bUseEgoState;
+	TeacherInteractor->bUseRaySensor = Teacher.bUseRaySensor;
+	TeacherInteractor->RaySettings = Teacher.RaySensor;
+	TeacherInteractor->bUseTeacherRaySensor = true;
+	TeacherInteractor->SetupInteractor(TeacherManagerRef);
+	ULearningAgentsInteractor* TeacherInteractorRef = TeacherInteractor;
+
+	TeacherPolicy = ULearningAgentsPolicy::MakePolicy(
+		TeacherManagerRef, TeacherInteractorRef, ULearningAgentsPolicy::StaticClass(), TEXT("TeacherPolicy"),
+		Teacher.EncoderNetwork, Teacher.PolicyNetwork, Teacher.DecoderNetwork,
+		false, false, false, Teacher.PolicySettings, Seed);
+	if (!TeacherPolicy)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: teacher MakePolicy failed: the Teacher observation settings don't match its networks. See LogLearning."));
+		return false;
+	}
+
+	for (ADrivingPawn* Car : Cars)
+	{
+		if (URaySensorComponent* Sensor = Car->GetTeacherRaySensor())
+		{
+			Sensor->Settings = Teacher.RaySensor;
+		}
+		TeacherManager->AddAgent(Car);
+	}
+	return true;
+}
+
+void ADrivingTrainingManager::TickRecord()
+{
+	// 1. What the STUDENT sees now (before the driver acts, so the observation never contains the answer).
+	Interactor->GatherObservations();
+
+	// 2. The driver acts. The baseline script drives from the pawn's own Tick.
+	if (TeacherPolicy)
+	{
+		TeacherPolicy->RunInference(0.0f);
+	}
+
+	// 3. Read the applied controls as the student's actions, and store observation + action.
+	RecordController->EvaluateController();
+	Recorder->AddExperience();
+	RecordedSteps += Cars.Num();
+
+	RespawnLostCars();
+	ClearContacts();
+	Traffic->UpdateTraffic(DecisionInterval);
+
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (Now - LastStatsTime > 60.0)
+	{
+		LastStatsTime = Now;
+		int32 Collisions = 0;
+		for (const ADrivingPawn* Car : Cars)
+		{
+			Collisions += Car ? Car->GetNumCollisions() : 0;
+		}
+		UE_LOG(LogDrivingRL, Display, TEXT("Recording: %.0f s sim, %lld samples (%.2f car-hours), %d collisions so far"),
+			Now, RecordedSteps, RecordedSteps * DecisionInterval / 3600.0f, Collisions);
+	}
+}
+
+void ADrivingTrainingManager::TickClone()
+{
+	if (bCloneDone)
+	{
+		return;
+	}
+
+	ImitationTrainer->RunTraining(Recording, ImitationSettings, ImitationTrainingSettings, CloneProcessSettings);
+
+	if (ImitationTrainer->HasTrainingFailed())
+	{
+		bCloneDone = true;
+		if (bCloneStarted)
+		{
+			// Learning Agents 5.8 quirk: when the trainer finishes between receiving the policy and the encoder,
+			// it reports "Error receiving encoder ... Training completed". The networks from the previous sync
+			// (10 iterations earlier) are in the assets, so the result is usable.
+			UE_LOG(LogDrivingRL, Display, TEXT("Cloning finished (the 'Error receiving encoder ... Training completed' line above is a harmless end-of-training race). Save All, then evaluate the networks."));
+		}
+		else
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("Cloning failed before it started, see LogLearning (does the recording match these observation settings?)."));
+		}
+		return;
+	}
+	if (ImitationTrainer->IsTraining())
+	{
+		bCloneStarted = true;
+	}
+	else if (bCloneStarted)
+	{
+		bCloneDone = true;
+		UE_LOG(LogDrivingRL, Display, TEXT("Cloning finished. The student networks (Encoder/Policy/Decoder assets) now hold the cloned driver: Save All, then evaluate them."));
+	}
+}
+
+void ADrivingTrainingManager::RespawnLostCars()
+{
+	for (ADrivingPawn* Car : Cars)
+	{
+		const bool bFlipped = Car && FVector::DotProduct(Car->GetActorUpVector(), FVector::UpVector) < 0.0f;
+		if (Car && (bFlipped || Track->GetDistanceFromTrack(Car->GetActorLocation()) > InferenceOffTrackDistance))
+		{
+			Car->ResetToTransform(FindSpawnTransform(Car));
 		}
 	}
 }

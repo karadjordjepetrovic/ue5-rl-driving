@@ -147,7 +147,7 @@ void UDrivingInteractor::GatherAgentObservation_Implementation(FLearningAgentsOb
 		IsCar.Init(0.0f, NumRays);
 		Closing.Init(0.0f, NumRays);
 
-		URaySensorComponent* Sensor = Car->GetRaySensor();
+		URaySensorComponent* Sensor = bUseTeacherRaySensor ? Car->GetTeacherRaySensor() : Car->GetRaySensor();
 		if (Sensor)
 		{
 			Sensor->Scan();

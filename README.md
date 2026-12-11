@@ -27,6 +27,8 @@ The best lone driver laps **49% faster** than the hand-written controller and is
 
 From v4 to v7, collisions per km dropped **91%** while the agents moved from a perfect map to sensor-style inputs only. Full details for every run are in [`docs/experiments.md`](docs/experiments.md).
 
+**Imitation learning (Dec 10–11).** A recording pipeline (a map-based teacher policy drives, the sensor-only student's inputs and the teacher's controls are recorded) and behaviour cloning work end to end, but neither the pure clone nor clone + PPO fine-tuning could finish a lap (≈3.5 collisions/km, >1,900 off-tracks in 10 min) — far behind PPO from scratch. The teacher relied on map information the student can't observe, and the clone never saw recoveries. Details in experiments #18–#19.
+
 ## What the agent sees and does (v7)
 
 | Input | Values | Real-car equivalent |
@@ -49,7 +51,7 @@ All code is in the `DrivingRL` module (`Source/DrivingRL`):
 | `Vehicle/` | `ADrivingPawn` (Chaos vehicle set up in C++, collision tracking with blame, speed limiter, autopilot for traffic), wheel classes |
 | `Track/` | `ATrackSpline` (closed-loop track; can copy a landscape road spline) |
 | `Sensors/` | `URaySensorComponent` (ring, parallel and droplet ray patterns, noise and dropout options) |
-| `RL/` | `UDrivingInteractor` (observations and actions), `UDrivingTrainingEnv` (rewards, episode ends, resets), `ADrivingTrainingManager` (spawns agents, PPO training or inference), `FOvertakeTracker` |
+| `RL/` | `UDrivingInteractor` (observations and actions), `UDrivingTrainingEnv` (rewards, episode ends, resets), `ADrivingTrainingManager` (spawns agents; Train, Infer, Record and Clone modes), `UDrivingRecordController` (records whoever drives), `FOvertakeTracker` |
 | `Traffic/` | `UDrivingTrafficComponent` (scripted slower cars) |
 | `Baseline/` | pure-pursuit controller (the scripted baseline, also drives traffic) |
 | `Eval/` | `ADrivingEvalManager` (fixed or seeded starts, flying laps, off-track and collision diagnostics, CSV output) |
@@ -70,6 +72,6 @@ PPO training runs in Learning Agents' trainer subprocess (UE's bundled Python an
 
 ## Next
 
-- Imitation learning: record driving (a teacher policy, then human players), pretrain by behaviour cloning, fine-tune with PPO.
+- Imitation learning, revisited: DAgger (the student drives, a teacher labels) with a teacher that sees what the student sees, or human demonstrations.
 - Off-track hotspots of the sensor-only agents, and convoys that still form during training.
 - Sensor noise and latency, more tracks for generalisation.

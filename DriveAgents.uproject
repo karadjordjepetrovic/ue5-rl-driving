@@ -48,6 +48,10 @@
 		{
 			"Name": "LearningCore",
 			"Enabled": true
+		},
+		{
+			"Name": "Tensorboard",
+			"Enabled": true
 		}
 	]
 }
