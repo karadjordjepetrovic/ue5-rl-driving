@@ -20,5 +20,11 @@ public class DrivingRL : ModuleRules
 			"LearningAgents",
 			"LearningAgentsTraining"
 		});
+
+		// Phase 5: render capture (PNG encoding)
+		PrivateDependencyModuleNames.AddRange(new string[]
+		{
+			"ImageWrapper"
+		});
 	}
 }
