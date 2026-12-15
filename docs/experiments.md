@@ -2,6 +2,88 @@
 
 One entry per run. Newest first.
 
+## #25 — ts1: distilled student upscaler (2026-12-15)
+
+- **Setup:** U-Net channels 24/48/72 (**0.28M parameters**, a quarter of tu2), trained 40k steps (~2.8 h, 0.25 s/step) on L1 + temporal loss **plus L1 to the teacher's output** (tu2, frozen, run on the same 8-frame clip with its own history), weight 1.0. `train.py --teacher tu2`.
+- **Size choice from speed first:** untrained models timed in PyTorch fp16 (speed doesn't depend on the weights): 16/32/48 4.8 ms, **24/48/72 6.6 ms**, 32/64/96 7.7 ms, tu2 48/96/144 12.5 ms. 8x fewer parameters is only 2.6x faster: ~3–4 ms is a fixed cost of the full-resolution work (bilinear base, history warp, blend) and kernel launches.
+
+| Model | Parameters | Val PSNR / SSIM / flicker | Test PSNR / SSIM / flicker | UE RDG fp16 |
+|---|---|---|---|---|
+| bilinear | — | 35.62 / 0.9575 / 1.73 | 34.38 / 0.9538 / 1.86 | — |
+| tu1 (#22) | 0.50M | 36.52 / 0.9645 / 1.20 | 35.57 / 0.9620 / 1.35 | — |
+| **ts1** | **0.28M** | 36.90 / 0.9670 / 1.21 | 35.94 / 0.9644 / 1.35 | **4.10 ms** (latency 4.55) |
+| tu2 (#22) | 1.12M | **37.52 / 0.9725 / 1.13** | **36.52 / 0.9693 / 1.28** | 6.40 ms (latency 6.83) |
+
+Findings:
+- **Distillation works:** ts1 beats tu1 (+0.37 dB on val and test) with half its parameters and the same flicker; it keeps **73% of tu2's gain** over bilinear (+1.56 of +2.14 dB on test).
+- **In UE it is 36% faster than tu2** (4.1 vs 6.4 ms), verified against PyTorch at 88–90 dB per frame; ONNX Runtime fp32 export identical, fp16 within 0.0005.
+- Live demo (#24) with ts1: 41 fps vs 36 with tu2 — smaller gain than the model times suggest, because the render thread now limits the frame.
+
+## #24 — Live upscaling in the game, CPU path → GPU path, and what profiling found (2026-12-15)
+
+`ADrivingLiveUpscaler`: camera rig on a policy-driven car, every frame jittered 640×360 capture + depth → motion vectors → model with its previous output as history → drawn over the game view (input | model). Editor, RTX 3070, Training Manager in Infer (16 agents + 4 traffic).
+
+| Version | Per frame | fps |
+|---|---|---|
+| CPU path (readbacks, C++ ParallelFor motion vectors, NNE RunSync), tu2 | capture 23 ms (GPU→CPU stalls), motion 1 ms, model 10.6 ms, display 7 ms | 17 |
+| GPU path (compute shaders + NNE RDG), tu2, volumetric clouds on | GPU 47 ms, of which **VolumetricCloud 28 ms** | 18 |
+| GPU path, tu2, `r.VolumetricCloud 0` | GPU 17.9 ms, game thread 0.8 ms, frame 27.4 ms (render thread) | **36** |
+| GPU path, **ts1**, clouds off | GPU 17.4 ms, game thread 1.0 ms, frame 24.4 ms | **41** |
+
+- **GPU path:** new module `DrivingRLShaders` (PostConfigInit, maps `Shaders/` to `/DrivingRL`) with three compute shaders in `DrivingUpscaler.usf`: pack the capture (re-encoded to sRGB values, as in the PNGs) and depth into planar float buffers; motion vectors (same maths as `drivedata.py`, cars as a structured buffer of matrices); model output → UAV render target. The model runs as an NNE RDG pass; outputs ping-pong between two buffers, so the history never leaves the GPU. One CPU readback a second remains (exposure).
+- **Profiling (`stat gpu`, `stat unit`):** the first GPU version was barely faster than the CPU path. Volumetric clouds took 28 of 47 ms: the main view reuses cloud history, but scene captures trace the clouds from scratch every frame. `r.ScreenPercentage 25` on the main view didn't help; `r.VolumetricCloud 0` doubled the frame rate. The depth capture now renders without clouds, fog and atmosphere (depth is unchanged). Our three compute passes don't appear among the top GPU costs.
+- **Remaining limit:** the render thread (~25–28 ms) preparing three scene renders per frame (main view, input, depth) and submitting the DirectML pass.
+- Recording 600 frames (input / model / native) from the CPU path → three-panel videos (`docs/videos/`) and the README comparison image.
+
+## #23 — In-engine inference: ONNX export and NNE benchmarks (2026-12-15)
+
+- **Export (`export_onnx.py`):** one recurrent step, static shapes (inputs: frame, depth, motion, valid, jitter, previous output → output). fp32, and fp16 for the U-Net only (warping stays fp32). Fix: the warp grid was exported as float64 (GridSample has no ORT kernel for it); now float32. Checked with ONNX Runtime CPU on a test sequence: fp32 identical to PyTorch.
+- **`ADrivingUpscalerBenchmark`:** loads the .onnx at runtime (`UNNEModelData::Init`), runs the 8-frame test sequence recurrently (feeding its own output back), compares every frame with PyTorch, saves PNGs, times 200 runs.
+
+| tu2, 640×360 → 1280×720, RTX 3070 | Matches PyTorch | Median ms / frame |
+|---|---|---|
+| NNE CPU (ORT), fp32 | ≥ 99 dB | 211.6 |
+| PyTorch CUDA, fp32 / fp16 autocast (`benchmark.py`, editor closed, cuDNN benchmark) | — | 18.1 / 12.5 |
+| NNE DirectML RunSync (CPU buffers in/out), fp32 | ≥ 99 dB | 14.6 |
+| NNE DirectML RunSync, fp16 | 84–87 dB | 10.5 |
+| **NNE DirectML RDG** (GPU buffers, history ping-pong on the GPU), fp16 | 84–87 dB | **6.4** throughput, 6.8 latency |
+
+Findings:
+- The engine computes the same model: fp32 identical, fp16 differences ≤ 0.0023 (invisible).
+- **~4 ms of RunSync's 10.5 ms was copying ~28 MB per frame** between CPU and GPU; the RDG path removes it. DirectML in UE is faster than PyTorch eager on the same GPU.
+- First PyTorch timings (40/66 ms) were with the editor open and cuDNN autotuning off — measure with nothing else on the GPU.
+
+## #22 — Temporal upscaler tu1 and tu2 (2026-12-14/15)
+
+- **Model:** recurrent; per frame a U-Net at input resolution (3 levels) sees the jittered frame, depth, motion, validity, jitter and the previous output warped by the motion vectors (space-to-depth); per output pixel it predicts a blend weight between that history and the bilinear upscale, plus a residual. The last layer starts at zero (an untrained model = 50/50 blend, a crude TAA).
+- **Training:** random 128×128 input crops (256×256 target) of 8-frame sequences, left-right flips (motion and jitter x negated), batch 4, AdamW, one-cycle LR 3e-4, mixed precision; loss L1 + temporal (frame-to-frame change after warping must match the target's) on valid pixels. Validation every 1k steps on 20 val sequences, full frames, recurrent.
+- Fix before the first run: invalid pixels' motion could be ±inf in float16 (points behind the previous camera) → zeroed in the loader.
+
+| Run | Channels | Parameters | Steps / time | Val (20 seq) PSNR / SSIM / flicker |
+|---|---|---|---|---|
+| bilinear | — | — | — | 34.74 / 0.9545 / 1.84 |
+| tu1 | 32/64/96 | 0.50M | 20k / ~95 min | 35.93 / 0.9619 / 1.26 |
+| **tu2** | 48/96/144 | 1.12M | 40k / overnight | **37.02 / 0.9704 / 1.17** |
+
+Full evaluation (`evaluate.py`, all sequences): see #25's table. tu2 test: **+2.14 dB, −31% flicker** vs bilinear.
+
+Findings:
+- **Both generalise:** the gain on the held-out test set is at least as large as on validation.
+- **tu1 behaves like good TAA:** jaggies and crawling gone, but softer than the target; thin road lines lost, slight ghosting on moving cars, faint streaks near thin geometry.
+- **tu2:** looked like tu1 for 13k steps, then pulled away (35.7 → 36.9 dB at 25–29k), flat for the last ~5k steps. SSIM rose most (0.962 → 0.970), i.e. more structure kept.
+
+## #21 — Camera dataset v1, motion vectors and baselines (2026-12-14)
+
+- **Capture (C++, `UDrivingCameraRig`, `ADrivingDatasetRecorder`):** front camera on 2 policy-driven cars (V8a2, Infer). Per frame: 640×360 input with Halton(2,3) sub-pixel jitter and no anti-aliasing, 1280×720 target rendered at 2× and box-filtered, depth (cm, float16), JSON labels (camera pose and intrinsics, jitter, ego state, lane centre to 80 m in camera space, cars within 100 m). 8-frame sequences at a fixed 30 Hz every 2 s; sun angle and fog randomised every 10 sequences. Format: `docs/dataset_format.md`.
+- **Problems found in the first full captures and fixed:**
+  - Ray-sensor debug lines were in the images (they are world geometry) → switched off while recording.
+  - ~27% of sequences nearly black: all on the same straight — a tunnel — with a fixed daylight exposure.
+  - Exposure per sequence via UE exposure settings didn't work in scene captures (clamped auto exposure and manual bias both had no reliable effect; the search ran to its limits) → brightness set with the colour-grading gain (2^stops) on top of a fixed manual exposure, measured once per sequence (log-average luminance → 0.12), shared by input and target.
+- **Dataset v1** (`drive_20261214_124354`): 4,800 frames, ~8 GB, ~11 min to record; brightness median 108/255, no black sequences, exposure −1.8 to +8 stops (tunnel ~+5); input vs target within 1 level except bright skies. 535 valid sequences (no respawn, mean speed ≥ 5 km/h); splits by blocks of 10 sequences (one lighting setting each): 432 train / 53 val / 50 test.
+- **Motion vectors (`drivedata.py`):** from depth + camera poses (static world), other cars' poses (their points move with them), own bonnet (zero motion); disocclusion check against the previous depth. Check (4 val sequences): warping the previous frame raises PSNR **21.6 → 30.1 dB**, 97.6% of pixels valid; the rest are moving cars' shadows and cones knocked around by cars.
+- **Jitter direction** verified on real frames: bicubic +jitter 32.8 dB, no correction 31.2, −jitter 29.0.
+- **Baselines (val, 53 sequences):** bilinear 35.62 dB / SSIM 0.9575 / flicker 1.73; bicubic 35.02 / 0.9498 / 2.07 — bicubic sharpens the input's aliasing, which also flickers more.
+
 ## #20 — Curriculum stage 1: driving alone with sensor-style inputs (V8 → V8a → V8a2) (2026-12-11)
 
 Idea: learn clean, fast driving first (no other cars, collisions off, rays don't see cars, car-related rewards off), then add traffic in stage 2 from the same weights.
