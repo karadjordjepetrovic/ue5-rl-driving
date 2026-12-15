@@ -47,6 +47,15 @@ USceneCaptureComponent2D* UDrivingCameraRig::MakeCapture(const TCHAR* Name, UTex
 	Capture->ShowFlags.SetMotionBlur(false);
 	Capture->ShowFlags.SetTemporalAA(false);
 	Capture->ShowFlags.SetAntiAliasing(false);
+	if (!bColor)
+	{
+		// Depth only: skip the expensive sky work (volumetric clouds are traced per capture, with no
+		// history to reuse); scene depth doesn't include them anyway.
+		Capture->ShowFlags.SetCloud(false);
+		Capture->ShowFlags.SetVolumetricFog(false);
+		Capture->ShowFlags.SetFog(false);
+		Capture->ShowFlags.SetAtmosphere(false);
+	}
 
 	Capture->ShowFlags.SetDepthOfField(false);
 
@@ -138,30 +147,45 @@ float UDrivingCameraRig::MeasureLogAverageLuminance()
 	return static_cast<float>(FMath::Exp(SumLog / Pixels.Num()));
 }
 
-void UDrivingCameraRig::CaptureFrame(int32 JitterIndex, FDrivingCapturedFrame& Out)
+FVector2D UDrivingCameraRig::ApplyJitter(int32 JitterIndex)
 {
+	if (!InputCapture || !Settings.bJitterInput)
+	{
+		return FVector2D::ZeroVector;
+	}
 	const int32 IW = Settings.InputWidth();
 	const int32 IH = Settings.InputHeight();
+	// Halton(2,3) in [-0.5, 0.5) pixels, starting at index 1 (index 0 is all zeros).
+	const float JX = Halton(JitterIndex + 1, 2) - 0.5f;
+	const float JY = Halton(JitterIndex + 1, 3) - 0.5f;
+
+	const float HalfFOV = FMath::DegreesToRadians(Settings.FOV) * 0.5f;
+	FMatrix Projection = FReversedZPerspectiveMatrix(HalfFOV, static_cast<float>(IW), static_cast<float>(IH), 10.0f); // 10 cm = UE's default near plane
+	// Shift the image by (JX, JY) pixels: NDC offset = 2 * pixels / size; NDC y points up, pixel y down.
+	Projection.M[2][0] += 2.0f * JX / IW;
+	Projection.M[2][1] -= 2.0f * JY / IH;
+	InputCapture->bUseCustomProjectionMatrix = true;
+	InputCapture->CustomProjectionMatrix = Projection;
+	return FVector2D(JX, JY);
+}
+
+FVector2D UDrivingCameraRig::RenderGPU(int32 JitterIndex)
+{
+	const FVector2D Jitter = ApplyJitter(JitterIndex);
+	if (InputCapture) InputCapture->CaptureScene();
+	if (DepthCapture) DepthCapture->CaptureScene();
+	if (TargetCapture) TargetCapture->CaptureScene();
+	return Jitter;
+}
+
+void UDrivingCameraRig::CaptureFrame(int32 JitterIndex, FDrivingCapturedFrame& Out)
+{
 	Out.CameraTransform = GetComponentTransform();
 
 	// 1. Input: optional sub-pixel jitter through a custom projection matrix.
 	if (InputCapture)
 	{
-		if (Settings.bJitterInput)
-		{
-			// Halton(2,3) in [-0.5, 0.5) pixels, starting at index 1 (index 0 is all zeros).
-			const float JX = Halton(JitterIndex + 1, 2) - 0.5f;
-			const float JY = Halton(JitterIndex + 1, 3) - 0.5f;
-			Out.JitterPixels = FVector2D(JX, JY);
-
-			const float HalfFOV = FMath::DegreesToRadians(Settings.FOV) * 0.5f;
-			FMatrix Projection = FReversedZPerspectiveMatrix(HalfFOV, static_cast<float>(IW), static_cast<float>(IH), 10.0f); // 10 cm = UE's default near plane
-			// Shift the image by (JX, JY) pixels: NDC offset = 2 * pixels / size; NDC y points up, pixel y down.
-			Projection.M[2][0] += 2.0f * JX / IW;
-			Projection.M[2][1] -= 2.0f * JY / IH;
-			InputCapture->bUseCustomProjectionMatrix = true;
-			InputCapture->CustomProjectionMatrix = Projection;
-		}
+		Out.JitterPixels = ApplyJitter(JitterIndex);
 		InputCapture->CaptureScene();
 		InputRT->GameThread_GetRenderTargetResource()->ReadPixels(Out.Input);
 	}

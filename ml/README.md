@@ -37,3 +37,13 @@ Jitter direction check (bicubic, 3 val sequences): +jitter 32.8 dB, no correctio
 Baselines, val (53 sequences): bilinear 35.62 dB / SSIM 0.9575 / flicker 1.73; bicubic 35.02 / 0.9498 / 2.07.
 
 tu1 (0.5M parameters, 20k steps, ~95 min), 20 val sequences during training: 35.93 dB / 0.9619 / 1.26 vs bilinear 34.74 / 0.9545 / 1.84.
+
+Full evaluation (test split, 50 sequences): bilinear 34.38 dB / 0.9538 / 1.86; tu1 35.57 / 0.9620 / 1.35; ts1 (0.28M, distilled from tu2) 35.94 / 0.9644 / 1.35; tu2 (1.12M) 36.52 / 0.9693 / 1.28.
+
+| Script | What it does |
+|---|---|
+| `export_onnx.py` | Exports one recurrent step to ONNX (fp32, fp16 U-Net) plus a test sequence with PyTorch's outputs; checks the export with ONNX Runtime if `ml/pydeps` has it (`& $py -m pip install --target ml\pydeps onnx onnxruntime`). |
+| `benchmark.py` | PyTorch timing of one step; `--channels` times an untrained model of any size. |
+| `make_video.py` | Side-by-side videos (input / model / native) from a `DrivingLiveUpscaler` recording. |
+
+In UE (RTX 3070, RDG, fp16): tu2 6.4 ms/frame, ts1 4.1 ms/frame.

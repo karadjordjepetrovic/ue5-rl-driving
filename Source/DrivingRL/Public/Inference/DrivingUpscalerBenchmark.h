@@ -42,6 +42,13 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Upscaler", meta = (ClampMin = 1))
 	int32 TimingRuns = 200;
 
+	/**
+	 * Use the render-graph (RDG) interface: inputs, history and output stay in GPU buffers and the model
+	 * runs as a pass in Unreal's render graph (no CPU copies). Off = RunSync with CPU buffers.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Upscaler")
+	bool bUseRDG = true;
+
 	UFUNCTION(CallInEditor, Category = "Upscaler")
 	void RunBenchmark();
 
@@ -49,6 +56,8 @@ protected:
 	virtual void BeginPlay() override;
 
 private:
+	void RunBenchmarkRDG();
+
 	/** Kept alive while the instance exists. */
 	UPROPERTY(Transient)
 	TObjectPtr<UNNEModelData> ModelData;

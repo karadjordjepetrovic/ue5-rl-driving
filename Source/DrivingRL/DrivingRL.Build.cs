@@ -25,7 +25,10 @@ public class DrivingRL : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"ImageWrapper",
-			"NNE"
+			"NNE",
+			"RenderCore",
+			"RHI",
+			"DrivingRLShaders"
 		});
 	}
 }

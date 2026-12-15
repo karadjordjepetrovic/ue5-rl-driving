@@ -88,6 +88,16 @@ public:
 
 	const FDrivingCameraSettings& GetSettings() const { return Settings; }
 
+	/**
+	 * Render the input (jittered), depth and, if enabled, target, without reading anything back: the
+	 * results stay in the render targets for GPU passes. Returns the jitter used, in input pixels.
+	 */
+	FVector2D RenderGPU(int32 JitterIndex);
+
+	UTextureRenderTarget2D* GetInputRT() const { return InputRT.Get(); }
+	UTextureRenderTarget2D* GetDepthRT() const { return DepthRT.Get(); }
+	UTextureRenderTarget2D* GetTargetRT() const { return TargetRT.Get(); }
+
 	/** Set the same brightness on the input and target captures, in stops (gain 2^Stops; +1 = twice as bright). */
 	void SetExposure(float Stops);
 
@@ -116,5 +126,6 @@ private:
 	TObjectPtr<UTextureRenderTarget2D> DepthRT;
 
 	static void ApplyExposure(USceneCaptureComponent2D* Capture, float Stops);
+	FVector2D ApplyJitter(int32 JitterIndex);
 	USceneCaptureComponent2D* MakeCapture(const TCHAR* Name, UTextureRenderTarget2D* Target, bool bColor, bool bFixExposure, float ExposureStops);
 };

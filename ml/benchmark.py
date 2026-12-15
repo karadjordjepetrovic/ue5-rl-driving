@@ -19,12 +19,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", default="tu2")
     ap.add_argument("--runs", type=int, default=200)
+    ap.add_argument("--channels", default="", help="time an untrained model of this size instead, e.g. 24,48,72 (speed does not depend on the weights)")
     args = ap.parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.backends.cudnn.benchmark = True
-    ck = torch.load(os.path.join(HERE, "checkpoints", args.name, "best.pt"), map_location=device, weights_only=False)
-    model = TemporalUpscaler(factor=2, ch=tuple(ck["channels"])).to(device).eval()
-    model.load_state_dict(ck["model"])
+    if args.channels:
+        model = TemporalUpscaler(factor=2, ch=tuple(int(c) for c in args.channels.split(","))).to(device).eval()
+        args.name = f"untrained {args.channels}"
+    else:
+        ck = torch.load(os.path.join(HERE, "checkpoints", args.name, "best.pt"), map_location=device, weights_only=False)
+        model = TemporalUpscaler(factor=2, ch=tuple(ck["channels"])).to(device).eval()
+        model.load_state_dict(ck["model"])
     h, w = 360, 640
     x = (torch.rand(1, 3, h, w, device=device), torch.full((1, 1, h, w), 1000.0, device=device),
          torch.zeros(1, 2, h, w, device=device), torch.ones(1, 1, h, w, device=device),

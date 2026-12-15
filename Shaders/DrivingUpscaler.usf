@@ -1,0 +1,163 @@
+// Neural upscaler (Phase 5C): GPU side of ADrivingLiveUpscaler.
+// Same maths as ml/drivedata.py and the CPU path in DrivingLiveUpscaler.cpp.
+
+#include "/Engine/Public/Platform.ush"
+
+#define SKY_DEPTH_CM 60000.0
+static const float3 CarHalf = float3(230.0, 95.0, 70.0);
+
+float3 LinearToSrgb(float3 c)
+{
+	return lerp(1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055, c * 12.92, step(c, 0.0031308));
+}
+
+float3 SrgbToLinear(float3 c)
+{
+	return lerp(pow((max(c, 0.0) + 0.055) / 1.055, 2.4), c / 12.92, step(c, 0.04045));
+}
+
+// ---------------------------------------------------------------- inputs
+
+int2 Size;
+uint bSrgbEncode;
+Texture2D<float4> ColorTex;
+Texture2D<float4> DepthTex;
+RWBuffer<float> Inp;
+RWBuffer<float> DepthOut;
+
+[numthreads(8, 8, 1)]
+void PackInputsCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(int2(Id.xy) >= Size))
+	{
+		return;
+	}
+	const uint N = Size.x * Size.y;
+	const uint i = Id.y * Size.x + Id.x;
+	float3 C = ColorTex.Load(int3(Id.xy, 0)).rgb;
+	if (bSrgbEncode)
+	{
+		C = LinearToSrgb(saturate(C)); // the model was trained on the 8-bit sRGB values of the PNGs
+	}
+	Inp[i] = C.r;
+	Inp[N + i] = C.g;
+	Inp[2 * N + i] = C.b;
+	DepthOut[i] = min(DepthTex.Load(int3(Id.xy, 0)).r, 65000.0);
+}
+
+// ---------------------------------------------------------------- motion vectors
+
+struct FCarMotion
+{
+	row_major float4x4 WorldToLocal;
+	row_major float4x4 PrevLocalToWorld;
+	float4 CentreRadiusSq;
+};
+
+float Focal;
+uint bHistory;
+uint NumCars;
+float4x4 CamToWorld;
+float4x4 WorldToPrevCam;
+float4x4 OwnWorldToLocal;
+float4x4 OwnPrevLocalToWorld;
+StructuredBuffer<FCarMotion> Cars;
+Buffer<float> DepthCur;
+Buffer<float> DepthPrev;
+RWBuffer<float> Motion;
+RWBuffer<float> Valid;
+
+bool InsideCar(float3 L)
+{
+	return abs(L.x) <= CarHalf.x + 30.0 && abs(L.y) <= CarHalf.y + 30.0 &&
+		L.z >= -CarHalf.z - 40.0 && L.z <= 2.0 * CarHalf.z + 40.0;
+}
+
+[numthreads(8, 8, 1)]
+void MotionCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(int2(Id.xy) >= Size))
+	{
+		return;
+	}
+	const uint N = Size.x * Size.y;
+	const uint i = Id.y * Size.x + Id.x;
+	Motion[i] = 0.0;
+	Motion[N + i] = 0.0;
+	Valid[i] = 0.0;
+	if (bHistory == 0)
+	{
+		return;
+	}
+
+	const float HalfW = Size.x * 0.5, HalfH = Size.y * 0.5;
+	const float D = DepthCur[i];
+	const float U = Id.x + 0.5, V = Id.y + 0.5;
+	const float3 P = float3(D, (U - HalfW) * D / Focal, -(V - HalfH) * D / Focal);
+	const float3 World = mul(float4(P, 1.0), CamToWorld).xyz;
+
+	float3 PrevWorld = World;
+	const float3 OwnLocal = mul(float4(World, 1.0), OwnWorldToLocal).xyz;
+	if (InsideCar(OwnLocal))
+	{
+		PrevWorld = mul(float4(OwnLocal, 1.0), OwnPrevLocalToWorld).xyz;
+	}
+	else
+	{
+		for (uint c = 0; c < NumCars; ++c)
+		{
+			const float3 Dlt = World - Cars[c].CentreRadiusSq.xyz;
+			if (dot(Dlt, Dlt) > Cars[c].CentreRadiusSq.w)
+			{
+				continue;
+			}
+			const float3 L = mul(float4(World, 1.0), Cars[c].WorldToLocal).xyz;
+			if (InsideCar(L))
+			{
+				PrevWorld = mul(float4(L, 1.0), Cars[c].PrevLocalToWorld).xyz;
+				break;
+			}
+		}
+	}
+
+	const float3 Pp = mul(float4(PrevWorld, 1.0), WorldToPrevCam).xyz;
+	const float Xp = max(Pp.x, 1e-3);
+	const float Up = HalfW + Focal * Pp.y / Xp;
+	const float Vp = HalfH - Focal * Pp.z / Xp;
+	bool bValid = Pp.x > 1.0 && Up >= 0.0 && Up < Size.x && Vp >= 0.0 && Vp < Size.y;
+	if (bValid)
+	{
+		const float Seen = DepthPrev[clamp(int(Vp), 0, Size.y - 1) * Size.x + clamp(int(Up), 0, Size.x - 1)];
+		bValid = D >= SKY_DEPTH_CM ? Seen >= SKY_DEPTH_CM : abs(Seen - Xp) <= 0.05 * Xp + 20.0;
+	}
+	if (bValid)
+	{
+		Motion[i] = Up - U;
+		Motion[N + i] = Vp - V;
+		Valid[i] = 1.0;
+	}
+}
+
+// ---------------------------------------------------------------- output
+
+int2 OutSize;
+uint bLinearize;
+Buffer<float> Output;
+RWTexture2D<float4> OutTex;
+
+[numthreads(8, 8, 1)]
+void UnpackOutputCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(int2(Id.xy) >= OutSize))
+	{
+		return;
+	}
+	const uint M = OutSize.x * OutSize.y;
+	const uint i = Id.y * OutSize.x + Id.x;
+	float3 C = saturate(float3(Output[i], Output[M + i], Output[2 * M + i]));
+	if (bLinearize)
+	{
+		C = SrgbToLinear(C);
+	}
+	OutTex[Id.xy] = float4(C, 1.0);
+}

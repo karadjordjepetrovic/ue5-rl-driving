@@ -98,6 +98,8 @@ def main():
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--train-split", default="train")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--teacher", default="", help="distillation: name of a trained model (e.g. tu2) whose outputs the student also learns")
+    ap.add_argument("--distill-weight", type=float, default=1.0, help="weight of the L1 loss to the teacher's output")
     args = ap.parse_args()
 
     torch.backends.cudnn.benchmark = True
@@ -108,6 +110,14 @@ def main():
 
     ch = tuple(int(c) for c in args.channels.split(","))
     model = TemporalUpscaler(factor=2, ch=ch).to(device)
+    teacher = None
+    if args.teacher:
+        tck = torch.load(os.path.join(HERE, "checkpoints", args.teacher, "best.pt"), map_location=device, weights_only=False)
+        teacher = TemporalUpscaler(factor=2, ch=tuple(tck["channels"])).to(device).eval()
+        teacher.load_state_dict(tck["model"])
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        print(f"teacher {args.teacher}: {sum(p.numel() for p in teacher.parameters()) / 1e3:.0f}k parameters, distill weight {args.distill_weight}")
     print(f"model: {sum(p.numel() for p in model.parameters()) / 1e3:.0f}k parameters")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.steps, pct_start=0.05)
@@ -134,6 +144,14 @@ def main():
         with torch.autocast(device_type=device, dtype=torch.float16, enabled=device == "cuda"):
             out = model(batch["inp"], batch["depth"], batch["mv"], batch["valid"], batch["jitter"])
         loss, tl = clip_loss(out.float(), batch, args.temporal_weight)
+        if teacher is not None:
+            # Distillation: also match the teacher's output (it runs on the same clip with its own history).
+            with torch.no_grad(), torch.autocast(device_type=device, dtype=torch.float16, enabled=device == "cuda"):
+                t_out = teacher(batch["inp"], batch["depth"], batch["mv"], batch["valid"], batch["jitter"])
+            dl = (out.float() - t_out.float().clamp(0, 1)).abs().mean()
+            loss = loss + args.distill_weight * dl
+            if step % 50 == 0:
+                writer.add_scalar("train/distill", dl.item(), step + 1)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)

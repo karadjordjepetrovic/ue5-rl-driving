@@ -1,0 +1,711 @@
+#include "Inference/DrivingLiveUpscaler.h"
+#include "Vehicle/DrivingPawn.h"
+#include "Sensors/RaySensorComponent.h"
+#include "DrivingRL.h"
+
+#include "DrivingUpscalerPasses.h"
+#include "NNE.h"
+#include "NNEModelData.h"
+#include "NNERuntimeRDG.h"
+#include "NNETypes.h"
+#include "RenderGraphBuilder.h"
+#include "RenderGraphUtils.h"
+#include "RenderingThread.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "TextureResource.h"
+#include "Async/Async.h"
+#include "Async/ParallelFor.h"
+#include "CanvasItem.h"
+#include "Debug/DebugDrawService.h"
+#include "Engine/Canvas.h"
+#include "Engine/Engine.h"
+#include "Engine/Texture2D.h"
+#include "EngineUtils.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformTime.h"
+#include "IImageWrapper.h"
+#include "IImageWrapperModule.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Modules/ModuleManager.h"
+
+namespace
+{
+	constexpr float SkyDepthCm = 60000.0f;
+	const FVector CarHalf(230.0f, 95.0f, 70.0f);
+
+	/** Same generous car box as ml/drivedata.py (_inside_car): the actor origin may sit at the floor. */
+	bool InsideCar(const FVector& L)
+	{
+		return FMath::Abs(L.X) <= CarHalf.X + 30.0f && FMath::Abs(L.Y) <= CarHalf.Y + 30.0f &&
+			L.Z >= -CarHalf.Z - 40.0f && L.Z <= 2.0f * CarHalf.Z + 40.0f;
+	}
+
+	UTexture2D* MakeTexture(int32 W, int32 H)
+	{
+		UTexture2D* T = UTexture2D::CreateTransient(W, H, PF_B8G8R8A8);
+		T->SRGB = true;
+		T->Filter = TF_Bilinear;
+		T->UpdateResource();
+		return T;
+	}
+
+	void UploadTexture(UTexture2D* Tex, const TArray<FColor>& Pixels, int32 W, int32 H)
+	{
+		if (!Tex || Pixels.Num() != W * H)
+		{
+			return;
+		}
+		TArray<FColor>* Copy = new TArray<FColor>(Pixels);
+		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(0, 0, 0, 0, W, H);
+		Tex->UpdateTextureRegions(0, 1, Region, W * sizeof(FColor), sizeof(FColor), reinterpret_cast<uint8*>(Copy->GetData()),
+			[Copy](uint8*, const FUpdateTextureRegion2D* R) { delete Copy; delete R; });
+	}
+
+	float Smooth(float Old, float New) { return Old <= 0.0f ? New : Old * 0.9f + New * 0.1f; }
+}
+
+/** Lives on the render thread once created: the model instance and the persistent GPU buffers. */
+struct FDrivingUpscalerGpuState
+{
+	TSharedPtr<UE::NNE::IModelRDG> Model;
+	TSharedPtr<UE::NNE::IModelInstanceRDG> Instance;
+	TArray<UE::NNE::FTensorShape> Shapes;
+	bool bShapesSet = false;
+	bool bFailed = false;
+	TRefCountPtr<FRDGPooledBuffer> Inp, Depth[2], Motion, Valid, Out[2];
+	int32 Cur = 0;
+};
+
+ADrivingLiveUpscaler::ADrivingLiveUpscaler()
+{
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.TickGroup = TG_PostUpdateWork; // after the cars moved this frame
+	Camera.bCaptureTarget = false;
+	Camera.Offset = FVector(100.0f, 0.0f, 150.0f); // as in dataset v1 (dataset.json)
+	Camera.Rotation = FRotator(-6.0f, 0.0f, 0.0f);
+	PendingWrites = MakeShared<FThreadSafeCounter>();
+}
+
+void ADrivingLiveUpscaler::BeginPlay()
+{
+	Super::BeginPlay();
+	if (!bRunOnPlay)
+	{
+		SetActorTickEnabled(false);
+		return;
+	}
+	StartTime = GetWorld()->GetTimeSeconds();
+	DrawHandle = UDebugDrawService::Register(TEXT("Game"), FDebugDrawDelegate::CreateUObject(this, &ADrivingLiveUpscaler::DrawOverlay));
+}
+
+void ADrivingLiveUpscaler::EndPlay(const EEndPlayReason::Type Reason)
+{
+	if (DrawHandle.IsValid())
+	{
+		UDebugDrawService::Unregister(DrawHandle);
+	}
+	if (Gpu.IsValid())
+	{
+		// GPU buffers are released on the render thread.
+		ENQUEUE_RENDER_COMMAND(DrivingLiveUpscalerRelease)([State = MoveTemp(Gpu)](FRHICommandListImmediate&) mutable { State.Reset(); });
+		FlushRenderingCommands();
+	}
+	const double Wait = FPlatformTime::Seconds() + 10.0;
+	while (PendingWrites->GetValue() > 0 && FPlatformTime::Seconds() < Wait)
+	{
+		FPlatformProcess::Sleep(0.01f);
+	}
+	Super::EndPlay(Reason);
+}
+
+bool ADrivingLiveUpscaler::Setup()
+{
+	// Car: policy-driven cars first, then traffic.
+	TArray<ADrivingPawn*> Cars;
+	for (TActorIterator<ADrivingPawn> It(GetWorld()); It; ++It)
+	{
+		if (!It->HasAutopilot()) Cars.Add(*It);
+	}
+	for (TActorIterator<ADrivingPawn> It(GetWorld()); It; ++It)
+	{
+		if (It->HasAutopilot()) Cars.Add(*It);
+	}
+	if (!Cars.IsValidIndex(CarIndex))
+	{
+		return false; // not spawned yet
+	}
+	Car = Cars[CarIndex];
+
+	// Model
+	const FString File = FPaths::IsRelative(ModelPath) ? FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / ModelPath) : ModelPath;
+	IW = Camera.InputWidth();
+	IH = Camera.InputHeight();
+	OW = Camera.Width;
+	OH = Camera.Height;
+	if (bGPU)
+	{
+		if (!SetupGPU(File))
+		{
+			bFailed = true;
+			return false;
+		}
+	}
+	else
+	{
+		FString Error;
+		if (!Model.Load(File, RuntimeName, Error))
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: %s"), *Error);
+			bFailed = true;
+			return false;
+		}
+	}
+	const TArray<TArray<uint32>>& ModelShapes = Model.InputShapes;
+	const TArray<uint32> Expect[] = { {1, 3, (uint32)IH, (uint32)IW}, {1, 1, (uint32)IH, (uint32)IW}, {1, 2, (uint32)IH, (uint32)IW},
+		{1, 1, (uint32)IH, (uint32)IW}, {1, 2}, {1, 3, (uint32)OH, (uint32)OW} };
+	if (ModelShapes.Num() != 6)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: expected 6 model inputs, got %d"), ModelShapes.Num());
+		bFailed = true;
+		return false;
+	}
+	for (int32 i = 0; i < 6; ++i)
+	{
+		if (ModelShapes[i] != Expect[i])
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: model input %s has another size than the camera (%dx%d -> %dx%d)"),
+				*Model.InputNames[i], IW, IH, OW, OH);
+			bFailed = true;
+			return false;
+		}
+	}
+	Focal = 0.5f * IW / FMath::Tan(FMath::DegreesToRadians(Camera.FOV) * 0.5f);
+
+	InInput.SetNumZeroed(3 * IW * IH);
+	InDepth.SetNumZeroed(IW * IH);
+	InMotion.SetNumZeroed(2 * IW * IH);
+	InValid.SetNumZeroed(IW * IH);
+	InJitter.SetNumZeroed(2);
+	InPrev.SetNumZeroed(3 * OW * OH);
+	Out.SetNumZeroed(3 * OW * OH);
+
+	// Camera rig on the car (same settings as the dataset; the target capture only if we show it).
+	FDrivingCameraSettings S = Camera;
+	S.bCaptureTarget = bCaptureNative;
+	S.bCaptureDepth = true;
+	S.bJitterInput = true;
+	Rig = NewObject<UDrivingCameraRig>(Car.Get(), TEXT("LiveUpscalerRig"));
+	Rig->SetupAttachment(Car->GetRootComponent());
+	Rig->RegisterComponent();
+	Rig->AttachToComponent(Car->GetRootComponent(), FAttachmentTransformRules::KeepRelativeTransform);
+	Rig->Setup(S, true, Stops);
+
+	if (bGPU)
+	{
+		OutputRT = NewObject<UTextureRenderTarget2D>(this);
+		OutputRT->bCanCreateUAV = true;
+		OutputRT->ClearColor = FLinearColor::Black;
+		OutputRT->InitCustomFormat(OW, OH, PF_FloatRGBA, true);
+		OutputRT->UpdateResourceImmediate(true);
+		if (bRecordFrames)
+		{
+			UE_LOG(LogDrivingRL, Warning, TEXT("LiveUpscaler: recording frames needs the CPU path (Use GPU off)"));
+		}
+	}
+	InputTex = MakeTexture(IW, IH);
+	ModelTex = MakeTexture(OW, OH);
+	NativeTex = MakeTexture(OW, OH);
+
+	HideDebugDrawing();
+	UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: %s on %s (%s), camera on %s, %dx%d -> %dx%d"),
+		*FPaths::GetCleanFilename(File), *RuntimeName, bGPU ? TEXT("GPU path, RDG") : TEXT("CPU path, RunSync"), *Car->GetName(), IW, IH, OW, OH);
+	return true;
+}
+
+bool ADrivingLiveUpscaler::SetupGPU(const FString& File)
+{
+	using namespace UE::NNE;
+	TArray<uint8> Bytes;
+	if (!FFileHelper::LoadFileToArray(Bytes, *File))
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: cannot read %s"), *File);
+		return false;
+	}
+	RdgModelData = NewObject<UNNEModelData>(this);
+	RdgModelData->Init(TEXT("onnx"), TConstArrayView64<uint8>(Bytes.GetData(), Bytes.Num()));
+	TWeakInterfacePtr<INNERuntimeRDG> Runtime = GetRuntime<INNERuntimeRDG>(RuntimeName);
+	if (!Runtime.IsValid() || Runtime->CanCreateModelRDG(RdgModelData) != EResultStatus::Ok)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: %s has no RDG interface or cannot create the model (GPU path needs NNERuntimeORTDml on D3D12)"), *RuntimeName);
+		return false;
+	}
+	Gpu = MakeShared<FDrivingUpscalerGpuState>();
+	Gpu->Model = Runtime->CreateModelRDG(RdgModelData);
+	Gpu->Instance = Gpu->Model.IsValid() ? Gpu->Model->CreateModelInstanceRDG() : nullptr;
+	if (!Gpu->Instance.IsValid())
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: could not create the RDG model instance"));
+		return false;
+	}
+	Model.InputShapes.Reset();
+	for (const FTensorDesc& D : Gpu->Instance->GetInputTensorDescs())
+	{
+		Gpu->Shapes.Add(FTensorShape::MakeFromSymbolic(D.GetShape()));
+		Model.InputShapes.Add(TArray<uint32>(Gpu->Shapes.Last().GetData()));
+		Model.InputNames.Add(D.GetName());
+	}
+	return true;
+}
+
+void ADrivingLiveUpscaler::TickGPU(float DeltaSeconds)
+{
+	const double T0 = FPlatformTime::Seconds();
+	UpdateExposure(); // one small readback per second
+
+	// Previous poses of the other cars (for their motion).
+	TArray<FDrivingCarMotionGPU> Cars;
+	const double RadiusSq = FMath::Square(CarHalf.Size() + 150.0);
+	for (TActorIterator<ADrivingPawn> It(GetWorld()); It; ++It)
+	{
+		if (*It == Car.Get()) continue;
+		if (const FTransform* Prev = PrevCars.Find(*It))
+		{
+			const FTransform Cur = It->GetActorTransform();
+			const FVector Centre = Cur.GetLocation() + Cur.GetRotation().GetUpVector() * CarHalf.Z * 0.5;
+			Cars.Add({ FMatrix44f(Cur.ToInverseMatrixWithScale()), FMatrix44f(Prev->ToMatrixWithScale()),
+				FVector4f(FVector3f(Centre), static_cast<float>(RadiusSq)) });
+		}
+	}
+
+	// Render the captures (no readback), then the GPU passes on the render thread, in this order.
+	const FVector2D Jitter = Rig->RenderGPU(FrameIndex);
+	const FTransform Cam = Rig->GetComponentTransform();
+	const FTransform Own = Car->GetActorTransform();
+	const bool bTeleported = bHaveHistory && FVector::Dist(Own.GetLocation(), PrevOwn.GetLocation()) > 1000.0;
+
+	FDrivingUpscalerFrameGPU Frame;
+	Frame.Size = FIntPoint(IW, IH);
+	Frame.Focal = Focal;
+	Frame.bHistory = bHaveHistory && !bTeleported && !bPaused;
+	Frame.bColorIsSrgbTexture = bInputSrgbEncode;
+	Frame.CamToWorld = FMatrix44f(Cam.ToMatrixWithScale());
+	Frame.WorldToPrevCam = FMatrix44f(PrevCamera.ToInverseMatrixWithScale());
+	Frame.OwnWorldToLocal = FMatrix44f(Own.ToInverseMatrixWithScale());
+	Frame.OwnPrevLocalToWorld = FMatrix44f(PrevOwn.ToMatrixWithScale());
+	Frame.Cars = MoveTemp(Cars);
+
+	FTextureRenderTargetResource* ColorRes = Rig->GetInputRT()->GameThread_GetRenderTargetResource();
+	FTextureRenderTargetResource* DepthRes = Rig->GetDepthRT()->GameThread_GetRenderTargetResource();
+	FTextureRenderTargetResource* OutRes = OutputRT->GameThread_GetRenderTargetResource();
+	const float JitterData[2] = { static_cast<float>(Jitter.X), static_cast<float>(Jitter.Y) };
+	const int32 N = IW * IH, M = OW * OH;
+	const FIntPoint OutSize(OW, OH);
+	const bool bLinearize = bOutputLinearize;
+
+	ENQUEUE_RENDER_COMMAND(DrivingLiveUpscalerGPU)(
+		[State = Gpu, Frame = MoveTemp(Frame), ColorRes, DepthRes, OutRes, J0 = JitterData[0], J1 = JitterData[1], N, M, OutSize, bLinearize]
+		(FRHICommandListImmediate& RHICmdList) mutable
+	{
+		using namespace UE::NNE;
+		FDrivingUpscalerGpuState& S = *State;
+		if (S.bFailed)
+		{
+			return;
+		}
+		if (!S.bShapesSet)
+		{
+			// Must happen on the thread that calls EnqueueRDG.
+			if (S.Instance->SetInputTensorShapes(S.Shapes) != EResultStatus::Ok)
+			{
+				UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: SetInputTensorShapes failed"));
+				S.bFailed = true;
+				return;
+			}
+			S.bShapesSet = true;
+		}
+
+		FRDGBuilder GraphBuilder(RHICmdList);
+		auto Buffer = [&GraphBuilder](TRefCountPtr<FRDGPooledBuffer>& Pooled, int32 Count, const TCHAR* Name) -> FRDGBufferRef
+		{
+			if (Pooled.IsValid())
+			{
+				return GraphBuilder.RegisterExternalBuffer(Pooled);
+			}
+			FRDGBufferDesc Desc = FRDGBufferDesc::CreateBufferDesc(sizeof(float), Count);
+			Desc.Usage |= EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::ShaderResource;
+			FRDGBufferRef B = GraphBuilder.CreateBuffer(Desc, Name);
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(B, PF_R32_FLOAT), 0u); // no garbage (NaN) in a first history
+			Pooled = GraphBuilder.ConvertToExternalBuffer(B);
+			return B;
+		};
+		const int32 Cur = S.Cur;
+		FRDGBufferRef Inp = Buffer(S.Inp, 3 * N, TEXT("Upscaler.Input"));
+		FRDGBufferRef DepthCur = Buffer(S.Depth[Cur], N, TEXT("Upscaler.Depth"));
+		FRDGBufferRef DepthPrev = Buffer(S.Depth[1 - Cur], N, TEXT("Upscaler.Depth"));
+		FRDGBufferRef Motion = Buffer(S.Motion, 2 * N, TEXT("Upscaler.Motion"));
+		FRDGBufferRef Valid = Buffer(S.Valid, N, TEXT("Upscaler.Valid"));
+		FRDGBufferRef Prev = Buffer(S.Out[1 - Cur], 3 * M, TEXT("Upscaler.Output"));
+		FRDGBufferRef Out = Buffer(S.Out[Cur], 3 * M, TEXT("Upscaler.Output"));
+
+		FRDGBufferDesc JitterDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(float), 2);
+		JitterDesc.Usage |= EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::ShaderResource;
+		FRDGBufferRef JitterBuf = GraphBuilder.CreateBuffer(JitterDesc, TEXT("Upscaler.Jitter"));
+		const float JitterValues[2] = { J0, J1 };
+		GraphBuilder.QueueBufferUpload(JitterBuf, JitterValues, sizeof(JitterValues)); // copied by RDG
+
+		Frame.Color = RegisterExternalTexture(GraphBuilder, ColorRes->GetRenderTargetTexture(), TEXT("Upscaler.Color"));
+		Frame.Depth = RegisterExternalTexture(GraphBuilder, DepthRes->GetRenderTargetTexture(), TEXT("Upscaler.DepthTex"));
+		FRDGTextureRef OutTex = RegisterExternalTexture(GraphBuilder, OutRes->GetRenderTargetTexture(), TEXT("Upscaler.OutTex"));
+
+		AddUpscalerInputPasses(GraphBuilder, Frame, Inp, DepthCur, DepthPrev, Motion, Valid);
+		const FTensorBindingRDG Inputs[] = { { Inp }, { DepthCur }, { Motion }, { Valid }, { JitterBuf }, { Prev } };
+		const FTensorBindingRDG Output{ Out };
+		if (S.Instance->EnqueueRDG(GraphBuilder, Inputs, MakeArrayView(&Output, 1)) != EResultStatus::Ok)
+		{
+			UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: EnqueueRDG failed"));
+			S.bFailed = true;
+		}
+		AddUpscalerOutputPass(GraphBuilder, Out, OutTex, OutSize, bLinearize);
+		GraphBuilder.Execute();
+		S.Cur = 1 - Cur;
+	});
+
+	// Remember this frame for the next one.
+	PrevCamera = Cam;
+	PrevOwn = Own;
+	PrevCars.Reset();
+	for (TActorIterator<ADrivingPawn> It(GetWorld()); It; ++It)
+	{
+		PrevCars.Add(*It, It->GetActorTransform());
+	}
+	bHaveHistory = !bPaused;
+	++FrameIndex;
+
+	MsGameThread = Smooth(MsGameThread, static_cast<float>((FPlatformTime::Seconds() - T0) * 1000.0));
+	MsFrame = Smooth(MsFrame, DeltaSeconds * 1000.0f);
+	const double Now = FPlatformTime::Seconds();
+	if (Now - LastLogTime > 5.0)
+	{
+		LastLogTime = Now;
+		UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler (GPU): game thread %.1f ms | frame %.1f ms (%.0f fps) | exposure %+.1f stops | GPU cost: console 'stat gpu' -> Driving upscaler + FModelInstanceORTDmlRDG"),
+			MsGameThread, MsFrame, MsFrame > 0 ? 1000.0f / MsFrame : 0.0f, Stops);
+	}
+}
+
+void ADrivingLiveUpscaler::HideDebugDrawing()
+{
+	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+	{
+		TArray<URaySensorComponent*> Sensors;
+		It->GetComponents(Sensors);
+		for (URaySensorComponent* Sensor : Sensors)
+		{
+			Sensor->bDrawDebug = false;
+		}
+	}
+}
+
+void ADrivingLiveUpscaler::UpdateExposure()
+{
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (LastExposureTime >= 0.0 && Now - LastExposureTime < ExposureIntervalSeconds)
+	{
+		return;
+	}
+	LastExposureTime = Now;
+	Rig->SetExposure(Stops);
+	const float L = Rig->MeasureLogAverageLuminance();
+	// Half a correction per update: adapts within a few seconds, no sudden jumps in the history.
+	Stops = FMath::Clamp(Stops + 0.5f * FMath::Clamp(FMath::Log2(ExposureTargetLuminance / FMath::Max(L, 1e-4f)), -3.0f, 3.0f), -6.0f, 8.0f);
+	Rig->SetExposure(Stops);
+}
+
+void ADrivingLiveUpscaler::ComputeMotion(const FTransform& Cam, const FTransform& PrevCam)
+{
+	// Same maths as ml/drivedata.py motion_vectors(), in world space: unproject with depth, follow the
+	// static world / the car the point belongs to / our own car, project into the previous camera.
+	const FTransform Own = Car->GetActorTransform();
+	struct FCarMotion { FTransform Cur, Prev; FVector Centre; };
+	TArray<FCarMotion> Others;
+	for (const TPair<FTransform, FTransform>& P : CarPoses)
+	{
+		Others.Add({ P.Key, P.Value, P.Key.GetLocation() + P.Key.GetRotation().GetUpVector() * CarHalf.Z * 0.5f });
+	}
+	const double BroadRadiusSq = FMath::Square(CarHalf.Size() + 150.0);
+	const float HalfW = IW * 0.5f, HalfH = IH * 0.5f;
+	const int32 N = IW * IH;
+
+	ParallelFor(IH, [&](int32 Y)
+	{
+		for (int32 X = 0; X < IW; ++X)
+		{
+			const int32 i = Y * IW + X;
+			const float D = InDepth[i];
+			const float U = X + 0.5f, V = Y + 0.5f;
+			const FVector P(D, (U - HalfW) * D / Focal, -(V - HalfH) * D / Focal);
+			const FVector World = Cam.TransformPosition(P);
+
+			FVector PrevWorld = World;
+			if (InsideCar(Own.InverseTransformPosition(World)))
+			{
+				PrevWorld = PrevOwn.TransformPosition(Own.InverseTransformPosition(World));
+			}
+			else
+			{
+				for (const FCarMotion& C : Others)
+				{
+					if (FVector::DistSquared(World, C.Centre) > BroadRadiusSq) continue;
+					const FVector L = C.Cur.InverseTransformPosition(World);
+					if (InsideCar(L))
+					{
+						PrevWorld = C.Prev.TransformPosition(L);
+						break;
+					}
+				}
+			}
+
+			const FVector Pp = PrevCam.InverseTransformPosition(PrevWorld);
+			const float Xp = FMath::Max(static_cast<float>(Pp.X), 1e-3f);
+			const float Up = HalfW + Focal * static_cast<float>(Pp.Y) / Xp;
+			const float Vp = HalfH - Focal * static_cast<float>(Pp.Z) / Xp;
+			bool bValid = Pp.X > 1.0 && Up >= 0.0f && Up < IW && Vp >= 0.0f && Vp < IH;
+			if (bValid)
+			{
+				const float Seen = PrevDepth[FMath::Clamp((int32)Vp, 0, IH - 1) * IW + FMath::Clamp((int32)Up, 0, IW - 1)];
+				bValid = D >= SkyDepthCm ? Seen >= SkyDepthCm : FMath::Abs(Seen - Xp) <= 0.05f * Xp + 20.0f;
+			}
+			InMotion[i] = bValid ? Up - U : 0.0f;
+			InMotion[N + i] = bValid ? Vp - V : 0.0f;
+			InValid[i] = bValid ? 1.0f : 0.0f;
+		}
+	});
+}
+
+void ADrivingLiveUpscaler::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	if (bFailed)
+	{
+		return;
+	}
+	if (!bReady)
+	{
+		if (GetWorld()->GetTimeSeconds() - StartTime < WarmupSeconds)
+		{
+			return;
+		}
+		bReady = Setup();
+		if (!bReady)
+		{
+			return;
+		}
+	}
+	if (!Car.IsValid() || !Rig)
+	{
+		return;
+	}
+	if (bGPU)
+	{
+		TickGPU(DeltaSeconds);
+		return;
+	}
+	const double T0 = FPlatformTime::Seconds();
+
+	// 1. Render the low-res jittered frame and depth.
+	UpdateExposure();
+	FDrivingCapturedFrame Frame;
+	Rig->CaptureFrame(FrameIndex, Frame);
+	const int32 N = IW * IH;
+	if (Frame.Input.Num() != N || Frame.Depth.Num() != N)
+	{
+		return;
+	}
+	ParallelFor(IH, [&](int32 Y)
+	{
+		for (int32 i = Y * IW, End = i + IW; i < End; ++i)
+		{
+			InInput[i] = Frame.Input[i].R / 255.0f;
+			InInput[N + i] = Frame.Input[i].G / 255.0f;
+			InInput[2 * N + i] = Frame.Input[i].B / 255.0f;
+			InDepth[i] = Frame.Depth[i].GetFloat();
+		}
+	});
+	InJitter[0] = static_cast<float>(Frame.JitterPixels.X);
+	InJitter[1] = static_cast<float>(Frame.JitterPixels.Y);
+	const double T1 = FPlatformTime::Seconds();
+
+	// 2. Motion vectors from the previous frame (history is reset after a respawn or when paused).
+	CarPoses.Reset();
+	for (TActorIterator<ADrivingPawn> It(GetWorld()); It; ++It)
+	{
+		if (*It == Car.Get()) continue;
+		if (const FTransform* Prev = PrevCars.Find(*It))
+		{
+			CarPoses.Add({ It->GetActorTransform(), *Prev });
+		}
+	}
+	const bool bTeleported = bHaveHistory && FVector::Dist(Car->GetActorLocation(), PrevOwn.GetLocation()) > 1000.0f;
+	if (bHaveHistory && !bTeleported && !bPaused)
+	{
+		ComputeMotion(Frame.CameraTransform, PrevCamera);
+	}
+	else
+	{
+		FMemory::Memzero(InMotion.GetData(), InMotion.Num() * sizeof(float));
+		FMemory::Memzero(InValid.GetData(), InValid.Num() * sizeof(float));
+	}
+	const double T2 = FPlatformTime::Seconds();
+
+	// 3. The model.
+	const bool bOk = Model.Run({ InInput.GetData(), InDepth.GetData(), InMotion.GetData(), InValid.GetData(), InJitter.GetData(), InPrev.GetData() }, Out.GetData());
+	const double T3 = FPlatformTime::Seconds();
+	if (!bOk)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: model run failed"));
+		bFailed = true;
+		return;
+	}
+	Swap(InPrev, Out); // this output is the next frame's history
+
+	// 4. Display (and record).
+	const int32 M = OW * OH;
+	TArray<FColor> ModelPixels;
+	ModelPixels.SetNumUninitialized(M);
+	ParallelFor(OH, [&](int32 Y)
+	{
+		auto To8 = [](float V) { return static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(V * 255.0f), 0, 255)); };
+		for (int32 i = Y * OW, End = i + OW; i < End; ++i)
+		{
+			ModelPixels[i] = FColor(To8(InPrev[i]), To8(InPrev[M + i]), To8(InPrev[2 * M + i]), 255);
+		}
+	});
+	UploadTexture(ModelTex, ModelPixels, OW, OH);
+	UploadTexture(InputTex, Frame.Input, IW, IH);
+	if (bCaptureNative)
+	{
+		UploadTexture(NativeTex, Frame.Target, OW, OH);
+	}
+	if (bRecordFrames && RecordDir.IsEmpty())
+	{
+		// Created when recording is switched on, also in the middle of a session.
+		RecordDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("LiveUpscaler") / FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
+		IFileManager::Get().MakeDirectory(*RecordDir, true);
+		Recorded = 0;
+		UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: recording to %s"), *RecordDir);
+	}
+	else if (!bRecordFrames && !RecordDir.IsEmpty())
+	{
+		UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: recorded %d frames to %s"), Recorded, *RecordDir);
+		RecordDir.Reset(); // switching it on again starts a new folder
+	}
+	if (bRecordFrames && Recorded < MaxRecordedFrames)
+	{
+		WriteFrame(Frame.Input, IW, IH, FString::Printf(TEXT("input_%05d.png"), Recorded));
+		WriteFrame(ModelPixels, OW, OH, FString::Printf(TEXT("model_%05d.png"), Recorded));
+		if (bCaptureNative)
+		{
+			WriteFrame(Frame.Target, OW, OH, FString::Printf(TEXT("native_%05d.png"), Recorded));
+		}
+		++Recorded;
+	}
+	const double T4 = FPlatformTime::Seconds();
+
+	// Remember this frame for the next one.
+	PrevDepth = InDepth;
+	PrevCamera = Frame.CameraTransform;
+	PrevOwn = Car->GetActorTransform();
+	PrevCars.Reset();
+	for (TActorIterator<ADrivingPawn> It(GetWorld()); It; ++It)
+	{
+		PrevCars.Add(*It, It->GetActorTransform());
+	}
+	bHaveHistory = !bPaused;
+	++FrameIndex;
+
+	MsCapture = Smooth(MsCapture, static_cast<float>((T1 - T0) * 1000.0));
+	MsMotion = Smooth(MsMotion, static_cast<float>((T2 - T1) * 1000.0));
+	MsModel = Smooth(MsModel, static_cast<float>((T3 - T2) * 1000.0));
+	MsDisplay = Smooth(MsDisplay, static_cast<float>((T4 - T3) * 1000.0));
+	MsFrame = Smooth(MsFrame, DeltaSeconds * 1000.0f);
+	if (T4 - LastLogTime > 5.0)
+	{
+		LastLogTime = T4;
+		UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: capture %.1f ms, motion %.1f ms, model %.1f ms, display %.1f ms | frame %.1f ms | exposure %+.1f stops"),
+			MsCapture, MsMotion, MsModel, MsDisplay, MsFrame, Stops);
+	}
+}
+
+void ADrivingLiveUpscaler::WriteFrame(const TArray<FColor>& Pixels, int32 W, int32 H, const FString& Name)
+{
+	const FString File = RecordDir / Name;
+	PendingWrites->Increment();
+	TSharedPtr<FThreadSafeCounter> Counter = PendingWrites;
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [File, Pixels, W, H, Counter]()
+	{
+		IImageWrapperModule& Module = FModuleManager::GetModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+		TSharedPtr<IImageWrapper> Png = Module.CreateImageWrapper(EImageFormat::PNG);
+		if (Png.IsValid() && Png->SetRaw(Pixels.GetData(), Pixels.Num() * sizeof(FColor), W, H, ERGBFormat::BGRA, 8))
+		{
+			const TArray64<uint8>& Data = Png->GetCompressed();
+			FFileHelper::SaveArrayToFile(TArrayView64<const uint8>(Data.GetData(), Data.Num()), *File);
+		}
+		Counter->Decrement();
+	});
+}
+
+void ADrivingLiveUpscaler::DrawOverlay(UCanvas* Canvas, APlayerController* PC)
+{
+	if (!Canvas || !bReady || (!ModelTex && !OutputRT))
+	{
+		return;
+	}
+	const float CW = Canvas->ClipX, CH = Canvas->ClipY;
+	auto DrawImage = [Canvas](UTexture* Tex, float X, float Y, float W, float H)
+	{
+		if (!Tex || !Tex->GetResource()) return;
+		FCanvasTileItem Tile(FVector2D(X, Y), Tex->GetResource(), FVector2D(W, H), FLinearColor::White);
+		Tile.BlendMode = SE_BLEND_Opaque;
+		Canvas->DrawItem(Tile);
+	};
+	auto Label = [Canvas](const FString& Text, float X, float Y)
+	{
+		FCanvasTextItem Item(FVector2D(X, Y), FText::FromString(Text), GEngine->GetMediumFont(), FLinearColor::White);
+		Item.EnableShadow(FLinearColor::Black);
+		Canvas->DrawItem(Item);
+	};
+
+	// Black background, then the images at 16:9.
+	FCanvasTileItem Back(FVector2D(0, 0), FVector2D(CW, CH), FLinearColor::Black);
+	Canvas->DrawItem(Back);
+	UTexture* InTex = bGPU && Rig ? static_cast<UTexture*>(Rig->GetInputRT()) : static_cast<UTexture*>(InputTex.Get());
+	UTexture* OutTex = bGPU ? static_cast<UTexture*>(OutputRT.Get()) : static_cast<UTexture*>(ModelTex.Get());
+	UTexture* NatTex = bGPU && Rig ? static_cast<UTexture*>(Rig->GetTargetRT()) : static_cast<UTexture*>(NativeTex.Get());
+	if (View == EDrivingUpscalerView::SideBySide)
+	{
+		const float W = CW * 0.5f, H = W * OH / OW, Y = (CH - H) * 0.5f;
+		DrawImage(InTex, 0, Y, W, H);
+		DrawImage(OutTex, W, Y, W, H);
+		Label(FString::Printf(TEXT("Input %dx%d (bilinear)"), IW, IH), 10, Y + 8);
+		Label(FString::Printf(TEXT("Neural upscaler %dx%d"), OW, OH), W + 10, Y + 8);
+	}
+	else
+	{
+		UTexture* Tex = View == EDrivingUpscalerView::Model ? OutTex : View == EDrivingUpscalerView::Input ? InTex : NatTex;
+		const float H = FMath::Min(CH, CW * OH / OW), W = H * OW / OH;
+		DrawImage(Tex, (CW - W) * 0.5f, (CH - H) * 0.5f, W, H);
+		const TCHAR* Names[] = { TEXT(""), TEXT("Neural upscaler"), TEXT("Input (bilinear)"), TEXT("Native (supersampled)") };
+		Label(Names[(int32)View], (CW - W) * 0.5f + 10, (CH - H) * 0.5f + 8);
+	}
+	if (bShowTimings && bGPU)
+	{
+		Label(FString::Printf(TEXT("%s, GPU path (RDG) | game thread %.1f ms | frame %.1f ms (%.0f fps) | GPU passes: 'stat gpu'"),
+			*RuntimeName, MsGameThread, MsFrame, MsFrame > 0 ? 1000.0f / MsFrame : 0.0f), 10, CH - 30);
+	}
+	else if (bShowTimings)
+	{
+		Label(FString::Printf(TEXT("%s | capture %.1f ms  motion %.1f ms  model %.1f ms  display %.1f ms | frame %.1f ms (%.0f fps)%s"),
+			*RuntimeName, MsCapture, MsMotion, MsModel, MsDisplay, MsFrame, MsFrame > 0 ? 1000.0f / MsFrame : 0.0f,
+			bRecordFrames ? *FString::Printf(TEXT(" | recorded %d"), Recorded) : TEXT("")), 10, CH - 30);
+	}
+}

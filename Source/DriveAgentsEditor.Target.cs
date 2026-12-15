@@ -12,5 +12,6 @@ public class DriveAgentsEditorTarget : TargetRules
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8;
 		ExtraModuleNames.Add("DriveAgents");
 		ExtraModuleNames.Add("DrivingRL");
+		ExtraModuleNames.Add("DrivingRLShaders");
 	}
 }

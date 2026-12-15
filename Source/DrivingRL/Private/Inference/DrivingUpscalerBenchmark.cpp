@@ -5,6 +5,7 @@
 #include "NNEModelData.h"
 #include "NNERuntimeCPU.h"
 #include "NNERuntimeGPU.h"
+#include "NNERuntimeRDG.h"
 #include "NNERuntimeRunSync.h"
 #include "NNETypes.h"
 
@@ -15,6 +16,10 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
+#include "RenderGraphBuilder.h"
+#include "RenderGraphUtils.h"
+#include "RenderingThread.h"
+#include "RHIGPUReadback.h"
 
 using namespace UE::NNE;
 
@@ -93,6 +98,11 @@ TSharedPtr<IModelInstanceRunSync> ADrivingUpscalerBenchmark::CreateInstance(cons
 
 void ADrivingUpscalerBenchmark::RunBenchmark()
 {
+	if (bUseRDG)
+	{
+		RunBenchmarkRDG();
+		return;
+	}
 	const FString ModelFile = ProjectPath(ModelPath);
 	const FString SampleDir = ProjectPath(SamplePath);
 	TArray<FString> Report;
@@ -235,4 +245,246 @@ void ADrivingUpscalerBenchmark::RunBenchmark()
 	const FString ReportFile = FPaths::GetPath(ModelFile) / FString::Printf(TEXT("ue_benchmark_%s_%s.txt"), *FPaths::GetBaseFilename(ModelFile), *RuntimeName);
 	FFileHelper::SaveStringArrayToFile(Report, *ReportFile);
 	UE_LOG(LogDrivingRL, Display, TEXT("Upscaler: report -> %s"), *ReportFile);
+}
+
+namespace
+{
+	/** Everything the render-thread part of the RDG benchmark needs, and its results. */
+	struct FRDGBenchState
+	{
+		TSharedPtr<IModelInstanceRDG> Instance;
+		TArray<FTensorShape> Shapes;
+		TArray<uint64> Counts;                  // floats per input
+		uint64 OutCount = 0;
+		TArray<TArray<float>> FrameInputs;      // per frame: inputs 0..4 concatenated
+		TArray<TArray<float>> FrameExpected;    // per frame: PyTorch output
+		int32 TimingRuns = 200;
+		TArray<FString> Report;
+		TArray<TArray<float>> Outputs;          // per frame: engine output (for PNGs)
+		bool bOk = false;
+	};
+
+	TRefCountPtr<FRDGPooledBuffer> MakeFloatBuffer(FRDGBuilder& GraphBuilder, uint64 Count, const TCHAR* Name)
+	{
+		FRDGBufferDesc Desc = FRDGBufferDesc::CreateBufferDesc(sizeof(float), static_cast<uint32>(Count));
+		Desc.Usage |= EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::ShaderResource;
+		FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(Desc, Name);
+		return GraphBuilder.ConvertToExternalBuffer(Buffer);
+	}
+
+	void UploadFloats(FRHICommandListImmediate& RHICmdList, FRDGPooledBuffer* Buffer, const float* Data, uint64 Count)
+	{
+		void* Dst = RHICmdList.LockBuffer(Buffer->GetRHI(), 0, static_cast<uint32>(Count * sizeof(float)), RLM_WriteOnly);
+		FMemory::Memcpy(Dst, Data, Count * sizeof(float));
+		RHICmdList.UnlockBuffer(Buffer->GetRHI());
+	}
+
+	void RunRDGOnRenderThread(FRHICommandListImmediate& RHICmdList, FRDGBenchState& S)
+	{
+		auto Log = [&S](const FString& Line)
+		{
+			UE_LOG(LogDrivingRL, Display, TEXT("Upscaler RDG: %s"), *Line);
+			S.Report.Add(Line);
+		};
+		// SetInputTensorShapes and EnqueueRDG must be called on the same thread (the render thread).
+		if (S.Instance->SetInputTensorShapes(S.Shapes) != EResultStatus::Ok)
+		{
+			Log(TEXT("SetInputTensorShapes failed"));
+			return;
+		}
+
+		// Persistent GPU buffers: 6 inputs, and two outputs used as ping-pong (one is the history).
+		TArray<TRefCountPtr<FRDGPooledBuffer>> In;
+		TRefCountPtr<FRDGPooledBuffer> OutBuf[2];
+		{
+			FRDGBuilder GraphBuilder(RHICmdList);
+			for (int32 i = 0; i < 6; ++i)
+			{
+				In.Add(MakeFloatBuffer(GraphBuilder, S.Counts[i], TEXT("UpscalerInput")));
+			}
+			OutBuf[0] = MakeFloatBuffer(GraphBuilder, S.OutCount, TEXT("UpscalerOutputA"));
+			OutBuf[1] = MakeFloatBuffer(GraphBuilder, S.OutCount, TEXT("UpscalerOutputB"));
+			GraphBuilder.Execute();
+		}
+		TArray<float> Zeros;
+		Zeros.SetNumZeroed(static_cast<int32>(S.OutCount));
+		UploadFloats(RHICmdList, OutBuf[1], Zeros.GetData(), S.OutCount); // frame 0 history
+
+		auto Enqueue = [&](FRDGBuilder& GraphBuilder, int32 Cur) -> FRDGBufferRef
+		{
+			TArray<FTensorBindingRDG, TInlineAllocator<6>> InB;
+			for (int32 i = 0; i < 5; ++i)
+			{
+				InB.Add({ GraphBuilder.RegisterExternalBuffer(In[i]) });
+			}
+			InB.Add({ GraphBuilder.RegisterExternalBuffer(OutBuf[1 - Cur]) }); // history = previous output, never leaves the GPU
+			FRDGBufferRef Out = GraphBuilder.RegisterExternalBuffer(OutBuf[Cur]);
+			FTensorBindingRDG OutB{ Out };
+			if (S.Instance->EnqueueRDG(GraphBuilder, InB, MakeArrayView(&OutB, 1)) != EResultStatus::Ok)
+			{
+				return nullptr;
+			}
+			return Out;
+		};
+
+		// 1. Correctness on the sample sequence: upload each frame's inputs, read the output back, compare.
+		int32 Cur = 0;
+		FRHIGPUBufferReadback Readback(TEXT("UpscalerReadback"));
+		const uint32 OutBytes = static_cast<uint32>(S.OutCount * sizeof(float));
+		for (int32 t = 0; t < S.FrameInputs.Num(); ++t)
+		{
+			uint64 Offset = 0;
+			for (int32 i = 0; i < 5; ++i)
+			{
+				UploadFloats(RHICmdList, In[i], S.FrameInputs[t].GetData() + Offset, S.Counts[i]);
+				Offset += S.Counts[i];
+			}
+			FRDGBuilder GraphBuilder(RHICmdList);
+			FRDGBufferRef Out = Enqueue(GraphBuilder, Cur);
+			if (!Out)
+			{
+				Log(TEXT("EnqueueRDG failed"));
+				GraphBuilder.Execute();
+				return;
+			}
+			AddEnqueueCopyPass(GraphBuilder, &Readback, Out, OutBytes);
+			GraphBuilder.Execute();
+			RHICmdList.BlockUntilGPUIdle();
+
+			TArray<float>& Result = S.Outputs.AddDefaulted_GetRef();
+			Result.SetNumUninitialized(static_cast<int32>(S.OutCount));
+			FMemory::Memcpy(Result.GetData(), Readback.Lock(OutBytes), OutBytes);
+			Readback.Unlock();
+
+			double MaxErr = 0.0, Mse = 0.0;
+			for (uint64 k = 0; k < S.OutCount; ++k)
+			{
+				const double E = FMath::Abs(static_cast<double>(Result[k]) - S.FrameExpected[t][k]);
+				MaxErr = FMath::Max(MaxErr, E);
+				Mse += E * E;
+			}
+			Mse /= S.OutCount;
+			Log(FString::Printf(TEXT("  frame %d: max |UE - PyTorch| %.4f, PSNR vs PyTorch %.1f dB"), t, MaxErr,
+				Mse > 1e-12 ? 10.0 * FMath::Loge(1.0 / Mse) / FMath::Loge(10.0) : 99.0));
+			Cur = 1 - Cur;
+		}
+
+		// 2. Timing, everything already on the GPU. (a) throughput: many frames queued back to back;
+		// (b) latency: one frame, then wait for the GPU, repeated.
+		for (int32 i = 0; i < 10; ++i)
+		{
+			FRDGBuilder GraphBuilder(RHICmdList);
+			Enqueue(GraphBuilder, Cur);
+			GraphBuilder.Execute();
+			Cur = 1 - Cur;
+		}
+		RHICmdList.BlockUntilGPUIdle();
+		double T0 = FPlatformTime::Seconds();
+		for (int32 i = 0; i < S.TimingRuns; ++i)
+		{
+			FRDGBuilder GraphBuilder(RHICmdList);
+			Enqueue(GraphBuilder, Cur);
+			GraphBuilder.Execute();
+			Cur = 1 - Cur;
+		}
+		RHICmdList.BlockUntilGPUIdle();
+		const double Throughput = (FPlatformTime::Seconds() - T0) * 1000.0 / S.TimingRuns;
+
+		TArray<double> Ms;
+		for (int32 i = 0; i < S.TimingRuns; ++i)
+		{
+			const double T = FPlatformTime::Seconds();
+			FRDGBuilder GraphBuilder(RHICmdList);
+			Enqueue(GraphBuilder, Cur);
+			GraphBuilder.Execute();
+			RHICmdList.BlockUntilGPUIdle();
+			Ms.Add((FPlatformTime::Seconds() - T) * 1000.0);
+			Cur = 1 - Cur;
+		}
+		Ms.Sort();
+		Log(FString::Printf(TEXT("timing over %d runs, all data on the GPU: throughput %.2f ms/frame; latency median %.2f ms, min %.2f ms, p95 %.2f ms"),
+			S.TimingRuns, Throughput, Ms[Ms.Num() / 2], Ms[0], Ms[FMath::Min(Ms.Num() - 1, Ms.Num() * 95 / 100)]));
+		S.bOk = true;
+	}
+}
+
+void ADrivingUpscalerBenchmark::RunBenchmarkRDG()
+{
+	const FString ModelFile = ProjectPath(ModelPath);
+	const FString SampleDir = ProjectPath(SamplePath);
+	TArray<uint8> OnnxBytes;
+	if (!FFileHelper::LoadFileToArray(OnnxBytes, *ModelFile))
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("Upscaler RDG: cannot read %s"), *ModelFile);
+		return;
+	}
+	ModelData = NewObject<UNNEModelData>(this);
+	ModelData->Init(TEXT("onnx"), TConstArrayView64<uint8>(OnnxBytes.GetData(), OnnxBytes.Num()));
+
+	TWeakInterfacePtr<INNERuntimeRDG> Runtime = GetRuntime<INNERuntimeRDG>(RuntimeName);
+	if (!Runtime.IsValid() || Runtime->CanCreateModelRDG(ModelData) != EResultStatus::Ok)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("Upscaler RDG: %s has no RDG interface or cannot create this model (needs NNERuntimeORTDml on D3D12)"), *RuntimeName);
+		return;
+	}
+	const double TCreate = FPlatformTime::Seconds();
+	TSharedPtr<IModelRDG> RdgModel = Runtime->CreateModelRDG(ModelData);
+	TSharedPtr<FRDGBenchState> S = MakeShared<FRDGBenchState>();
+	S->Instance = RdgModel.IsValid() ? RdgModel->CreateModelInstanceRDG() : nullptr;
+	if (!S->Instance.IsValid())
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("Upscaler RDG: could not create the model instance"));
+		return;
+	}
+	S->Report.Add(FString::Printf(TEXT("%s on %s (RDG), model created in %.0f ms"), *FPaths::GetCleanFilename(ModelFile), *RuntimeName,
+		(FPlatformTime::Seconds() - TCreate) * 1000.0));
+	for (const FTensorDesc& D : S->Instance->GetInputTensorDescs())
+	{
+		S->Shapes.Add(FTensorShape::MakeFromSymbolic(D.GetShape()));
+		S->Counts.Add(S->Shapes.Last().Volume());
+	}
+	if (S->Counts.Num() != 6)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("Upscaler RDG: expected 6 inputs"));
+		return;
+	}
+	S->OutCount = S->Counts[5]; // output has the same shape as prev_out
+	S->TimingRuns = TimingRuns;
+
+	for (int32 t = 0;; ++t)
+	{
+		TArray<uint8> Raw, Exp;
+		if (!FFileHelper::LoadFileToArray(Raw, *(SampleDir / FString::Printf(TEXT("f%02d_in.bin"), t)), FILEREAD_Silent) ||
+			!FFileHelper::LoadFileToArray(Exp, *(SampleDir / FString::Printf(TEXT("f%02d_expected.bin"), t)), FILEREAD_Silent))
+		{
+			break;
+		}
+		TArray<float>& FIn = S->FrameInputs.AddDefaulted_GetRef();
+		FIn.SetNumUninitialized(Raw.Num() / sizeof(float));
+		FMemory::Memcpy(FIn.GetData(), Raw.GetData(), Raw.Num());
+		TArray<float>& FExp = S->FrameExpected.AddDefaulted_GetRef();
+		FExp.SetNumUninitialized(Exp.Num() / sizeof(float));
+		FMemory::Memcpy(FExp.GetData(), Exp.GetData(), Exp.Num());
+	}
+	if (S->FrameInputs.Num() == 0)
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("Upscaler RDG: no sample frames in %s"), *SampleDir);
+		return;
+	}
+
+	ENQUEUE_RENDER_COMMAND(DrivingUpscalerRDGBenchmark)([S, RdgModel](FRHICommandListImmediate& RHICmdList)
+	{
+		RunRDGOnRenderThread(RHICmdList, *S);
+	});
+	FlushRenderingCommands(); // wait for the render thread: it's a benchmark
+
+	const FTensorShape& Prev = S->Shapes[5];
+	const int32 H = static_cast<int32>(Prev.GetData()[2]), W = static_cast<int32>(Prev.GetData()[3]);
+	for (int32 t = 0; t < S->Outputs.Num(); ++t)
+	{
+		SavePlanarRgbPng(SampleDir / FString::Printf(TEXT("f%02d_ue_rdg.png"), t), S->Outputs[t], W, H);
+	}
+	const FString ReportFile = FPaths::GetPath(ModelFile) / FString::Printf(TEXT("ue_benchmark_%s_%s_rdg.txt"), *FPaths::GetBaseFilename(ModelFile), *RuntimeName);
+	FFileHelper::SaveStringArrayToFile(S->Report, *ReportFile);
+	UE_LOG(LogDrivingRL, Display, TEXT("Upscaler RDG: %s -> %s"), S->bOk ? TEXT("done") : TEXT("FAILED"), *ReportFile);
 }
