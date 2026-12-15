@@ -21,10 +21,11 @@ public class DrivingRL : ModuleRules
 			"LearningAgentsTraining"
 		});
 
-		// Phase 5: render capture (PNG encoding)
+		// Phase 5: render capture (PNG encoding), in-engine inference (NNE)
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
-			"ImageWrapper"
+			"ImageWrapper",
+			"NNE"
 		});
 	}
 }

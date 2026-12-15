@@ -1,0 +1,18 @@
+{
+  "bilinear": {
+    "psnr": 35.616855877750325,
+    "ssim": 0.9574621437855486,
+    "flicker": 1.73208072452211
+  },
+  "bicubic": {
+    "psnr": 35.02100603085644,
+    "ssim": 0.9497505517781906,
+    "flicker": 2.0655749722953756
+  },
+  "_info": {
+    "data": "D:\\dev\\DriveAgents\\Saved\\Datasets\\drive_20261214_124354",
+    "split": "val",
+    "sequences": 53,
+    "frames": 424
+  }
+}
