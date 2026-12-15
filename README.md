@@ -2,7 +2,7 @@
 
 Autonomous driving agents trained with reinforcement learning in **Unreal Engine 5.8**, written entirely in **C++** with the Learning Agents plugin (no Blueprint graphs), and a **neural temporal upscaler** trained on the simulator's camera frames and running live inside the engine.
 
-The project started as a C++ rebuild of Epic's [Learning to Drive](https://dev.epicgames.com/community/learning/tutorials/qj2O/unreal-engine-learning-to-drive) tutorial and grew into a small simulation study of what a self-driving stack needs: realistic sensors instead of map data, safe behaviour around other cars, and measurable, repeatable evaluation. Phase 5 turns the simulator into a synthetic-data factory for real-time graphics ML: a 640×360 render is reconstructed to 1280×720 by a small recurrent network (PyTorch → ONNX → Unreal NNE on the GPU) — see [Neural upscaling](#neural-upscaling-phase-5).
+The project started as a C++ rebuild of Epic's [Learning to Drive](https://dev.epicgames.com/community/learning/tutorials/qj2O/unreal-engine-learning-to-drive) tutorial and grew into a small simulation study of what a self-driving stack needs: realistic sensors instead of map data, safe behaviour around other cars, and measurable, repeatable evaluation. Phase 5 turns the simulator into a synthetic-data factory for real-time graphics ML: a 640×360 render is reconstructed to 1280×720 by a small recurrent network (PyTorch → ONNX → Unreal NNE on the GPU) — see [Neural upscaling](#neural-upscaling-phase-5) or the standalone write-up [`docs/neural-upscaler.md`](docs/neural-upscaler.md).
 
 ## Results at a glance
 
