@@ -47,3 +47,28 @@ Full evaluation (test split, 50 sequences): bilinear 34.38 dB / 0.9538 / 1.86; t
 | `make_video.py` | Side-by-side videos (input / model / native) from a `DrivingLiveUpscaler` recording. |
 
 In UE (RTX 3070, RDG, fp16): tu2 6.4 ms/frame, ts1 4.1 ms/frame.
+
+## Phase 6B: segmentation (camera → road / car / obstacle / background)
+
+Needs a dataset recorded with segmentation on (Phase 6A, `fNN_seg.png`). `check_seg.py` checks the masks against the LiDAR labels first.
+
+| Script | What it does |
+|---|---|
+| `check_seg.py` | Masks and LiDAR points drawn over the frames; agreement between LiDAR labels and the mask for points the camera can see. |
+| `upscale_dataset.py` | Runs an upscaler (default ts1) recurrently over every sequence and saves `fNN_ts1.png`: what the segmentation network will see in the engine. |
+| `seg_model.py` | SegNet: strided stem + the upscaler's small U-Net at 640×360, class scores upsampled to 1280×720 (~0.3M parameters). |
+| `seg_data.py` | Frames + masks; input `native` (full-res render), `bilinear` (low-res stretched), or an upscaler's output. |
+| `seg_train.py` | Weighted cross-entropy (rare classes count more), random 640×384 crops with flips, val mIoU every 1000 steps → `ml/checkpoints/<name>`, TensorBoard `ml/runs/<name>`. |
+| `seg_evaluate.py` | Per-class IoU on the test split for several networks (`--cross`: every network on every input) → `ml/results/seg/metrics.json`, pictures image \| truth \| prediction. |
+
+```powershell
+& $py ml\check_seg.py --data $data --frames 12
+& $py ml\prepare.py --data $data
+& $py ml\upscale_dataset.py --data $data --name ts1
+& $py ml\seg_train.py --data $data --input ts1      --name seg_ts1
+& $py ml\seg_train.py --data $data --input bilinear --name seg_bilinear
+& $py ml\seg_train.py --data $data --input native   --name seg_native
+& $py ml\seg_evaluate.py --data $data --names seg_native,seg_bilinear,seg_ts1 --cross
+```
+
+The question the three runs answer: does the upscaler make perception better than the cheap frame, and how close does it get to a full-resolution camera?

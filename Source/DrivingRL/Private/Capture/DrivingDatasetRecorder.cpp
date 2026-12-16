@@ -41,6 +41,21 @@ namespace
 			FFileHelper::SaveArrayToFile(Png->GetCompressed(), *Path);
 		}
 	}
+
+	/** 8-bit single-channel PNG (class ids). */
+	void WritePngGray(const FString& Path, const TArray<uint8>& Pixels, int32 W, int32 H)
+	{
+		if (Pixels.Num() != W * H)
+		{
+			return;
+		}
+		IImageWrapperModule& Module = FModuleManager::GetModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+		TSharedPtr<IImageWrapper> Png = Module.CreateImageWrapper(EImageFormat::PNG);
+		if (Png.IsValid() && Png->SetRaw(Pixels.GetData(), Pixels.Num(), W, H, ERGBFormat::Gray, 8))
+		{
+			FFileHelper::SaveArrayToFile(Png->GetCompressed(), *Path);
+		}
+	}
 }
 
 ADrivingDatasetRecorder::ADrivingDatasetRecorder()
@@ -321,11 +336,22 @@ void ADrivingDatasetRecorder::CaptureAll()
 		const FString Base = Dir / FString::Printf(TEXT("f%02d"), FrameInSequence);
 		FString Meta = BuildMeta(State, *Rig, Frame, bTeleported);
 
+		// LiDAR: x, y, z (cm, LiDAR frame), class, object id (car id, -1 = not a car) as float32. Ids now, on the game thread.
+		TArray<float> Lidar;
+		Lidar.Reserve(Frame.Lidar.Num() * 5);
+		for (const FDrivingLidarPoint& P : Frame.Lidar)
+		{
+			const bool bCar = P.Class == static_cast<uint8>(EDrivingSegClass::Car) && P.Actor;
+			Lidar.Append({ P.Local.X, P.Local.Y, P.Local.Z, static_cast<float>(P.Class), bCar ? static_cast<float>(GetCarId(P.Actor)) : -1.0f });
+		}
+		const bool bWriteLidar = S.bCaptureLidar;
+
 		const int32 IW = S.InputWidth(), IH = S.InputHeight(), TW = S.Width, TH = S.Height;
 		PendingWrites->Increment();
 		TSharedPtr<FThreadSafeCounter> Counter = PendingWrites;
 		AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask,
-			[Dir, Base, Meta = MoveTemp(Meta), Input = MoveTemp(Frame.Input), Target = MoveTemp(Frame.Target), Depth = MoveTemp(Frame.Depth), IW, IH, TW, TH, Counter]() mutable
+			[Dir, Base, Meta = MoveTemp(Meta), Input = MoveTemp(Frame.Input), Target = MoveTemp(Frame.Target), Depth = MoveTemp(Frame.Depth),
+			 Seg = MoveTemp(Frame.Seg), Lidar = MoveTemp(Lidar), bWriteLidar, IW, IH, TW, TH, Counter]() mutable
 		{
 			IFileManager::Get().MakeDirectory(*Dir, true);
 			WritePng(Base + TEXT("_input.png"), MoveTemp(Input), IW, IH);
@@ -336,6 +362,14 @@ void ADrivingDatasetRecorder::CaptureAll()
 			if (Depth.Num() > 0)
 			{
 				FFileHelper::SaveArrayToFile(TArrayView<const uint8>(reinterpret_cast<const uint8*>(Depth.GetData()), Depth.Num() * sizeof(FFloat16)), *(Base + TEXT("_depth.f16")));
+			}
+			if (Seg.Num() > 0)
+			{
+				WritePngGray(Base + TEXT("_seg.png"), Seg, TW, TH);
+			}
+			if (bWriteLidar)
+			{
+				FFileHelper::SaveArrayToFile(TArrayView<const uint8>(reinterpret_cast<const uint8*>(Lidar.GetData()), Lidar.Num() * sizeof(float)), *(Base + TEXT("_lidar.f32")));
 			}
 			FFileHelper::SaveStringToFile(Meta, *(Base + TEXT("_meta.json")));
 			Counter->Decrement();
@@ -405,6 +439,13 @@ FString ADrivingDatasetRecorder::BuildMeta(const FRigState& State, const UDrivin
 	}
 	J += TEXT("\n  ],\n");
 
+	// LiDAR pose (world). Points are in this frame: X forward, Y right, Z up, cm.
+	if (S.bCaptureLidar)
+	{
+		J += FString::Printf(TEXT("  \"lidar\": {\"location_cm\": %s, \"rotation_quat_xyzw\": %s, \"points\": %d},\n"),
+			*Vec(Frame.LidarTransform.GetLocation()), *Quat(Frame.LidarTransform.GetRotation()), Frame.Lidar.Num());
+	}
+
 	J += FString::Printf(TEXT("  \"lighting\": {\"sun_pitch_deg\": %.2f, \"sun_yaw_deg\": %.2f, \"fog_density\": %.5f, \"exposure_stops\": %.3f}\n"), SunPitch, SunYaw, FogDensity, State.Stops);
 	J += TEXT("}\n");
 	return J;
@@ -419,11 +460,13 @@ void ADrivingDatasetRecorder::WriteDatasetInfo() const
 	for (int32 i = 0; i < Cameras.Num(); ++i)
 	{
 		const FDrivingCameraSettings& S = Cameras[i];
-		J += FString::Printf(TEXT("%s\n    {\"name\": \"%s\", \"offset_cm\": %s, \"rotation_pyr_deg\": [%.2f, %.2f, %.2f], \"fov_deg\": %.2f, \"target_size\": [%d, %d], \"input_size\": [%d, %d], \"supersample\": %d, \"jitter\": %s, \"depth\": %s}"),
+		J += FString::Printf(TEXT("%s\n    {\"name\": \"%s\", \"offset_cm\": %s, \"rotation_pyr_deg\": [%.2f, %.2f, %.2f], \"fov_deg\": %.2f, \"target_size\": [%d, %d], \"input_size\": [%d, %d], \"supersample\": %d, \"jitter\": %s, \"depth\": %s, \"segmentation\": %s, \"lidar\": %s,\n     \"lidar_offset_cm\": %s, \"lidar_channels\": %d, \"lidar_elevation_deg\": [%.2f, %.2f], \"lidar_azimuth_step_deg\": %.3f, \"lidar_range_cm\": %.0f}"),
 			i ? TEXT(",") : TEXT(""), *S.Name.ToString(), *Vec(S.Offset), S.Rotation.Pitch, S.Rotation.Yaw, S.Rotation.Roll, S.FOV,
-			S.Width, S.Height, S.InputWidth(), S.InputHeight(), S.Supersample, S.bJitterInput ? TEXT("true") : TEXT("false"), S.bCaptureDepth ? TEXT("true") : TEXT("false"));
+			S.Width, S.Height, S.InputWidth(), S.InputHeight(), S.Supersample, S.bJitterInput ? TEXT("true") : TEXT("false"), S.bCaptureDepth ? TEXT("true") : TEXT("false"),
+			S.bCaptureSegmentation ? TEXT("true") : TEXT("false"), S.bCaptureLidar ? TEXT("true") : TEXT("false"),
+			*Vec(S.LidarOffset), S.LidarChannels, S.LidarLowerDeg, S.LidarUpperDeg, S.LidarAzimuthStepDeg, S.LidarRange);
 	}
-	J += TEXT("\n  ],\n  \"format\": \"see docs/dataset_format.md\"\n}\n");
+	J += TEXT("\n  ],\n  \"seg_classes\": [\"background\", \"road\", \"car\", \"obstacle\"],\n  \"format\": \"see docs/dataset_format.md\"\n}\n");
 	FFileHelper::SaveStringToFile(J, *(OutputDir / TEXT("dataset.json")));
 }
 

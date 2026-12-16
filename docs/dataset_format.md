@@ -12,6 +12,8 @@ Saved/Datasets/<name>_<YYYYMMDD_HHMMSS>/
       f00_input.png                 # low-res input (target / InputDivisor), sub-pixel jittered, no anti-aliasing
       f00_target.png                # high-res target, rendered at Supersample x and box-filtered (clean reference)
       f00_depth.f16                 # scene depth at input resolution, cm, raw little-endian float16, row-major
+      f00_seg.png                   # Phase 6A: class id per pixel at TARGET resolution (unjittered), 8-bit grey
+      f00_lidar.f32                 # Phase 6A: LiDAR hits, float32 x 5 per point (see below)
       f00_meta.json                 # labels for this frame
       f01_...
 ```
@@ -49,3 +51,21 @@ v = H/2 - f * Z / X
 ### Motion vectors
 
 Not stored: compute them in Python from depth + the two camera poses (static world) and from the `cars[]` poses (moving cars). This keeps the capture C++-only and gives exact motion for every pixel.
+
+## Phase 6A: segmentation and LiDAR labels
+
+**Classes** (`dataset.json` → `seg_classes`): 0 background, 1 road, 2 car, 3 obstacle.
+
+- **Road** = spline-mesh road pieces, or any actor/component tagged `Road`. Tag kerbs or walls that are built from spline meshes `NotRoad` to keep them out.
+- **Car** = every other driving car (own car excluded: its bonnet is background).
+- **Obstacle** = any actor tagged `Obstacle`.
+
+**`fNN_seg.png`**: one byte per pixel, same size and viewpoint as the target image (no jitter). Made in the engine without materials: a full depth capture plus one depth capture per class that renders only that class; a pixel gets the class whose depth matches the full scene's there (cars over obstacles over road). Pixels farther than 600 m stay background.
+
+**`fNN_lidar.f32`**: raw little-endian float32, 5 per point: `x, y, z` (cm, LiDAR frame: X forward, Y right, Z up, car-aligned at the mount), `class`, `object` (car id as in `cars[]`, −1 = not a car). Hits only. The LiDAR sits at `lidar_offset_cm` on the car (roof), with `lidar_channels` beams between the two `lidar_elevation_deg` values, sweeping the camera's view (± FOV/2 + 5°) every `lidar_azimuth_step_deg`. Its world pose per frame is `lidar.location_cm` / `lidar.rotation_quat_xyzw` in the meta file.
+
+```python
+a = np.fromfile(path, dtype=np.float32).reshape(-1, 5)   # or Frame.lidar() in ml/drivedata.py
+```
+
+To bring points into the camera: LiDAR → world with the LiDAR pose, world → camera with the camera pose (`Frame.lidar_to_camera`), then project as above. `ml/check_seg.py` draws masks and points over the images and reports how well they agree.

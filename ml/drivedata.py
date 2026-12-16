@@ -19,7 +19,8 @@ import os
 import numpy as np
 from PIL import Image
 
-SKY_DEPTH_CM = 60000.0  # depth is clamped to 65000 cm; treat anything beyond this as sky
+SKY_DEPTH_CM = 60000.0
+SEG_CLASSES = ["background", "road", "car", "obstacle"]  # values in fNN_seg.png and the LiDAR class column  # depth is clamped to 65000 cm; treat anything beyond this as sky
 
 
 # ---------------------------------------------------------------- math
@@ -71,6 +72,40 @@ class Frame:
         """float32 h x w, cm along the camera's forward axis, unjittered."""
         w, h = self.input_size
         return np.fromfile(self.base + "_depth.f16", dtype=np.float16).reshape(h, w).astype(np.float32)
+
+    # ---- Phase 6A labels
+
+    def has_seg(self):
+        return os.path.exists(self.base + "_seg.png")
+
+    def seg(self):
+        """uint8 H x W class ids (SEG_CLASSES) at target resolution, aligned with the target image."""
+        return np.asarray(Image.open(self.base + "_seg.png"))
+
+    def has_lidar(self):
+        return os.path.exists(self.base + "_lidar.f32")
+
+    def lidar(self):
+        """LiDAR hits: points (N,3) float64 in the LiDAR frame (X forward, Y right, Z up, cm),
+        cls (N,) int class ids, obj (N,) int car id (-1 = not a car)."""
+        a = np.fromfile(self.base + "_lidar.f32", dtype=np.float32).reshape(-1, 5)
+        return a[:, :3].astype(np.float64), a[:, 3].astype(np.int64), a[:, 4].astype(np.int64)
+
+    def lidar_to_camera(self, pts):
+        """LiDAR-frame points (N,3) -> camera space (N,3), via both world poses."""
+        L = self.meta["lidar"]
+        world = pts @ quat_to_mat(L["rotation_quat_xyzw"]).T + np.array(L["location_cm"], dtype=np.float64)
+        return (world - self.T) @ self.R
+
+    def project_target(self, cam_pts):
+        """Camera-space points -> target pixel coords (u, v) and a mask of points in front of the camera and inside the image."""
+        W, H = self.target_size
+        f = float(self.meta["camera"]["focal_px_target"])
+        X = np.maximum(cam_pts[:, 0], 1e-3)
+        u = W / 2 + f * cam_pts[:, 1] / X
+        v = H / 2 - f * cam_pts[:, 2] / X
+        ok = (cam_pts[:, 0] > 10.0) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        return u, v, ok
 
 
 class Sequence:
