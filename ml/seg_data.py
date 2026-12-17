@@ -6,6 +6,7 @@ The image the network sees depends on --input:
   <name>   : an upscaler's output, saved by upscale_dataset.py (e.g. ts1)
 All are on the target grid, aligned with the mask.
 """
+import os
 import random
 
 import numpy as np
@@ -17,8 +18,40 @@ import drivedata as dd
 from model import upsample_jittered
 
 
+IGNORE = 255  # label value that is left out of the loss and the scores
+
+
 def frames_of(root, split):
     return [f for seq in dd.list_sequences(root, split) for f in seq.frames if f.has_seg()]
+
+
+def ego_mask(root, sample=200, near_cm=350.0):
+    """Pixels covered by the own car (bonnet), at target resolution: the camera is fixed to the car, so
+    these pixels are very close in (almost) every frame. Computed once from the depth images and saved
+    as <root>/ego_mask.png (255 = own car). Perception ignores them, as real stacks mask the ego vehicle."""
+    path = os.path.join(root, "ego_mask.png")
+    if os.path.exists(path):
+        return np.asarray(Image.open(path)) > 127
+    frames = [f for seq in dd.list_sequences(root, min_speed_kmh=0.0) for f in seq.frames]
+    if not frames:
+        raise SystemExit(f"no frames found in {root!r} -- check the --data folder")
+    frames = frames[::max(1, len(frames) // sample)][:sample]
+    near = np.mean([f.depth() < near_cm for f in frames], axis=0) > 0.9  # input resolution
+    W, H = frames[0].target_size
+    mask = np.asarray(Image.fromarray((near * 255).astype(np.uint8)).resize((W, H), Image.NEAREST)) > 127
+    # grow by a few pixels so the bonnet's edge is covered too
+    m = torch.from_numpy(mask.astype(np.float32))[None, None]
+    mask = (torch.nn.functional.max_pool2d(m, 9, stride=1, padding=4)[0, 0] > 0).numpy()
+    Image.fromarray((mask * 255).astype(np.uint8)).save(path)
+    print(f"ego mask: {100 * mask.mean():.1f}% of the image -> {path}")
+    return mask
+
+
+def load_seg(fr, ego):
+    seg = np.array(fr.seg())
+    if ego is not None:
+        seg[ego] = IGNORE
+    return seg
 
 
 def load_image(fr, kind):
@@ -42,15 +75,15 @@ def to_tensors(img, seg):
 class SegCrops(Dataset):
     """Training: random crop of a random frame, random left-right flip."""
 
-    def __init__(self, frames, kind, crop=(384, 640), items_per_epoch=10000):
-        self.frames, self.kind, self.crop, self.n = frames, kind, crop, items_per_epoch
+    def __init__(self, frames, kind, crop=(384, 640), items_per_epoch=10000, ego=None):
+        self.frames, self.kind, self.crop, self.n, self.ego = frames, kind, crop, items_per_epoch, ego
 
     def __len__(self):
         return self.n
 
     def __getitem__(self, i):
         fr = self.frames[random.randrange(len(self.frames))]
-        img, seg = load_image(fr, self.kind), fr.seg()
+        img, seg = load_image(fr, self.kind), load_seg(fr, self.ego)
         H, W = seg.shape
         ch, cw = self.crop
         y, x = random.randrange(0, H - ch + 1), random.randrange(0, W - cw + 1)
@@ -63,20 +96,21 @@ class SegCrops(Dataset):
 class SegFull(Dataset):
     """Evaluation: whole frames."""
 
-    def __init__(self, frames, kind):
-        self.frames, self.kind = frames, kind
+    def __init__(self, frames, kind, ego=None):
+        self.frames, self.kind, self.ego = frames, kind, ego
 
     def __len__(self):
         return len(self.frames)
 
     def __getitem__(self, i):
         fr = self.frames[i]
-        return to_tensors(load_image(fr, self.kind), fr.seg())
+        return to_tensors(load_image(fr, self.kind), load_seg(fr, self.ego))
 
 
 def confusion(pred, seg, k=4):
-    """k x k counts, rows = truth, cols = prediction."""
-    idx = seg.reshape(-1) * k + pred.reshape(-1)
+    """k x k counts, rows = truth, cols = prediction. Ignored pixels are left out."""
+    keep = seg.reshape(-1) != IGNORE
+    idx = seg.reshape(-1)[keep] * k + pred.reshape(-1)[keep]
     return torch.bincount(idx, minlength=k * k).reshape(k, k)
 
 
