@@ -139,7 +139,8 @@ def true_objects(pts, gt_cls, obj, ids, ground):
         mem = sel[obj[sel] == cid]
         if len(mem) >= 5:
             p = pts[mem]
-            cars.append({"points": set(mem.tolist()), "centroid": p.mean(0), "nearest": float(np.hypot(p[:, 0], p[:, 1]).min())})
+            cars.append({"points": set(mem.tolist()), "centroid": p.mean(0), "nearest": float(np.hypot(p[:, 0], p[:, 1]).min()),
+                         "id": int(cid)})
     obst, _ = make_objects(pts, gt_cls, ids, OBST, ground, check=False)
     obst = [o for o in obst if len(o["points"]) >= 3]
     return {CAR: cars, OBST: obst}
