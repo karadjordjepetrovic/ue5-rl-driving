@@ -4,6 +4,7 @@
 #include "GameFramework/Actor.h"
 #include "Capture/DrivingCameraRig.h"
 #include "Inference/DrivingNNEModel.h"
+#include "Perception/DrivingPerception.h"
 #include "DrivingLiveUpscaler.generated.h"
 
 class ADrivingPawn;
@@ -109,6 +110,26 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Upscaler|Segmentation", meta = (EditCondition = "bSegmentation", ClampMin = 0, ClampMax = 1))
 	float SegOpacity = 0.5f;
 
+	// --- Phase 6C: perception (camera-LiDAR fusion, tracking, road-edge rays)
+
+	/**
+	 * Fuse the segmentation with a LiDAR scan every frame: tracked cars and obstacles with position, velocity and
+	 * distance, plus road-edge rays (GPU path with segmentation only). The class mask is read back from the GPU
+	 * asynchronously, so results lag the image by 1-3 frames. Read them with GetPerception().
+	 */
+	UPROPERTY(EditAnywhere, Category = "Upscaler|Perception", meta = (EditCondition = "bSegmentation"))
+	bool bPerception = true;
+
+	/** The own car's bonnet in the image (written by ml/seg_data.py for the dataset the network learned from). Same camera placement needed. */
+	UPROPERTY(EditAnywhere, Category = "Upscaler|Perception", meta = (EditCondition = "bPerception"))
+	FString EgoMaskPath = TEXT("Saved/Datasets/drive_20261216_142049/ego_mask.png");
+
+	/** Top-down map in the corner: road-edge rays, tracked objects with id and distance. */
+	UPROPERTY(EditAnywhere, Category = "Upscaler|Perception", meta = (EditCondition = "bPerception"))
+	bool bShowPerception = true;
+
+	const FDrivingPerceptionOutput& GetPerception() const { return PerceptionOut; }
+
 	// --- Exposure: picked like the dataset (log-average luminance), adapted slowly
 
 	UPROPERTY(EditAnywhere, Category = "Upscaler|Exposure")
@@ -140,6 +161,24 @@ private:
 	void HideDebugDrawing();
 	void DrawOverlay(UCanvas* Canvas, APlayerController* PC);
 	void WriteFrame(const TArray<FColor>& Pixels, int32 W, int32 H, const FString& Name);
+	void LoadEgoMask();
+	void RunPerception();
+	void DrawPerception(UCanvas* Canvas);
+
+	// Phase 6C
+	struct FPerceptionPacket
+	{
+		TArray<FVector3f> Lidar;
+		FTransform LidarToWorld, Camera;
+		double Time = 0.0;
+	};
+	TMap<int32, FPerceptionPacket> Packets; // by frame index, until that frame's mask comes back from the GPU
+	FDrivingPerception Perception;
+	FDrivingPerceptionOutput PerceptionOut;
+	TBitArray<> EgoMask;
+	int32 ProcessedFrame = -1;
+	int32 MaskW = 0, MaskH = 0;
+	float MsPerception = 0.0f, MsLidar = 0.0f;
 
 	FDrivingNNEModel Model;
 	bool bReady = false;

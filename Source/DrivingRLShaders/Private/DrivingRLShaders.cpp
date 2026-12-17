@@ -23,6 +23,7 @@ IMPLEMENT_MODULE(FDrivingRLShadersModule, DrivingRLShaders);
 DECLARE_GPU_STAT_NAMED(DrivingUpscalerInputs, TEXT("Driving upscaler: inputs + motion"));
 DECLARE_GPU_STAT_NAMED(DrivingUpscalerOutput, TEXT("Driving upscaler: output"));
 DECLARE_GPU_STAT_NAMED(DrivingSegOverlay, TEXT("Driving segmentation: overlay"));
+DECLARE_GPU_STAT_NAMED(DrivingPackMask, TEXT("Driving perception: pack mask"));
 
 class FDrivingPackInputsCS : public FGlobalShader
 {
@@ -171,4 +172,31 @@ void AddSegOverlayPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Output, FRDGBuff
 	P->SegTex = GraphBuilder.CreateUAV(OutTexture);
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DrivingSegmentation.Overlay"),
 		TShaderMapRef<FDrivingSegOverlayCS>(ShaderMap), P, FComputeShaderUtils::GetGroupCount(OutSize, FIntPoint(8, 8)));
+}
+
+class FDrivingPackMaskCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FDrivingPackMaskCS);
+	SHADER_USE_PARAMETER_STRUCT(FDrivingPackMaskCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntPoint, OutSize)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<float>, Classes)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, PackedMask)
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FDrivingPackMaskCS, "/DrivingRL/DrivingUpscaler.usf", "PackMaskCS", SF_Compute);
+
+void AddPackMaskPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Classes, FRDGBufferRef Packed, FIntPoint OutSize)
+{
+	RDG_EVENT_SCOPE_STAT(GraphBuilder, DrivingPackMask, "DrivingPackMask");
+	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+	FDrivingPackMaskCS::FParameters* P = GraphBuilder.AllocParameters<FDrivingPackMaskCS::FParameters>();
+	P->OutSize = OutSize;
+	P->Classes = GraphBuilder.CreateSRV(Classes, PF_R32_FLOAT);
+	P->PackedMask = GraphBuilder.CreateUAV(Packed, PF_R32_UINT);
+	const int32 NumUints = (OutSize.X / 2) * (OutSize.Y / 2) / 4;
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DrivingPerception.PackMask"),
+		TShaderMapRef<FDrivingPackMaskCS>(ShaderMap), P, FIntVector(FMath::DivideAndRoundUp(NumUints, 64), 1, 1));
 }

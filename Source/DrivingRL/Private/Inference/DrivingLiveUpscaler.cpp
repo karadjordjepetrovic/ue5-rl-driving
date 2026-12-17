@@ -28,6 +28,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
+#include "RHIGPUReadback.h"
 
 namespace
 {
@@ -83,6 +84,14 @@ struct FDrivingUpscalerGpuState
 	bool bSegShapesSet = false;
 	bool bSegFailed = false;
 	TRefCountPtr<FRDGPooledBuffer> Classes;
+
+	// Phase 6C: half-resolution class mask, read back to the CPU asynchronously (ring of 3, no stalls)
+	TRefCountPtr<FRDGPooledBuffer> Packed;
+	TUniquePtr<FRHIGPUBufferReadback> Readback[3];
+	int32 ReadbackFrame[3] = { -1, -1, -1 };
+	FCriticalSection MaskLock;
+	TArray<uint8> LatestMask; // guarded by MaskLock
+	int32 LatestFrame = -1;   // guarded by MaskLock
 };
 
 ADrivingLiveUpscaler::ADrivingLiveUpscaler()
@@ -90,8 +99,8 @@ ADrivingLiveUpscaler::ADrivingLiveUpscaler()
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.TickGroup = TG_PostUpdateWork; // after the cars moved this frame
 	Camera.bCaptureTarget = false;
-	Camera.Offset = FVector(100.0f, 0.0f, 150.0f); // as in dataset v1 (dataset.json)
-	Camera.Rotation = FRotator(-6.0f, 0.0f, 0.0f);
+	Camera.Offset = FVector(40.0f, 0.0f, 120.0f); // as in dataset v2 (dataset.json), which the segmentation network learned from
+	Camera.Rotation = FRotator(-4.0f, 0.0f, 0.0f);
 	PendingWrites = MakeShared<FThreadSafeCounter>();
 }
 
@@ -203,6 +212,7 @@ bool ADrivingLiveUpscaler::Setup()
 	S.bCaptureTarget = bCaptureNative;
 	S.bCaptureDepth = true;
 	S.bJitterInput = true;
+	S.bCaptureSegmentation = false; // labels are for datasets; live, the network provides the classes
 	Rig = NewObject<UDrivingCameraRig>(Car.Get(), TEXT("LiveUpscalerRig"));
 	Rig->SetupAttachment(Car->GetRootComponent());
 	Rig->RegisterComponent();
@@ -234,6 +244,13 @@ bool ADrivingLiveUpscaler::Setup()
 	NativeTex = MakeTexture(OW, OH);
 
 	HideDebugDrawing();
+	if (bPerception && Gpu.IsValid() && Gpu->SegInstance.IsValid())
+	{
+		MaskW = OW / 2;
+		MaskH = OH / 2;
+		LoadEgoMask();
+		UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: perception on (%dx%d class mask, LiDAR %d beams)"), MaskW, MaskH, Camera.LidarChannels);
+	}
 	UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: %s on %s (%s), camera on %s, %dx%d -> %dx%d"),
 		*FPaths::GetCleanFilename(File), *RuntimeName, bGPU ? TEXT("GPU path, RDG") : TEXT("CPU path, RunSync"), *Car->GetName(), IW, IH, OW, OH);
 	return true;
@@ -336,6 +353,23 @@ void ADrivingLiveUpscaler::TickGPU(float DeltaSeconds)
 		}
 	}
 
+	// Phase 6C: results of an earlier frame whose class mask has come back; then this frame's LiDAR scan.
+	const bool bDoPerception = MaskW > 0;
+	if (bDoPerception)
+	{
+		RunPerception();
+		const double TL = FPlatformTime::Seconds();
+		TArray<FDrivingLidarPoint> Hits;
+		FPerceptionPacket& Packet = Packets.Add(FrameIndex);
+		Rig->ScanLidar(Hits, Packet.LidarToWorld);
+		Packet.Lidar.Reserve(Hits.Num());
+		for (const FDrivingLidarPoint& H : Hits) Packet.Lidar.Add(H.Local);
+		Packet.Camera = Rig->GetComponentTransform();
+		Packet.Time = GetWorld()->GetTimeSeconds();
+		Packets.Remove(FrameIndex - 10); // frames whose mask never came back
+		MsLidar = Smooth(MsLidar, static_cast<float>((FPlatformTime::Seconds() - TL) * 1000.0));
+	}
+
 	// Render the captures (no readback), then the GPU passes on the render thread, in this order.
 	const FVector2D Jitter = Rig->RenderGPU(FrameIndex);
 	const FTransform Cam = Rig->GetComponentTransform();
@@ -364,7 +398,8 @@ void ADrivingLiveUpscaler::TickGPU(float DeltaSeconds)
 	const bool bLinearize = bOutputLinearize;
 
 	ENQUEUE_RENDER_COMMAND(DrivingLiveUpscalerGPU)(
-		[State = Gpu, Frame = MoveTemp(Frame), ColorRes, DepthRes, OutRes, SegRes, SegAlpha, J0 = JitterData[0], J1 = JitterData[1], N, M, OutSize, bLinearize]
+		[State = Gpu, Frame = MoveTemp(Frame), ColorRes, DepthRes, OutRes, SegRes, SegAlpha, J0 = JitterData[0], J1 = JitterData[1], N, M, OutSize, bLinearize,
+		 bDoPerception, FrameIdx = FrameIndex]
 		(FRHICommandListImmediate& RHICmdList) mutable
 	{
 		using namespace UE::NNE;
@@ -450,11 +485,47 @@ void ADrivingLiveUpscaler::TickGPU(float DeltaSeconds)
 				{
 					FRDGTextureRef SegTex = RegisterExternalTexture(GraphBuilder, SegRes->GetRenderTargetTexture(), TEXT("Segmentation.Tex"));
 					AddSegOverlayPass(GraphBuilder, Out, Classes, SegTex, OutSize, bLinearize, SegAlpha);
+
+					// Phase 6C: pack the classes into a half-resolution byte mask and start copying it to the CPU.
+					const int32 Slot = FrameIdx % 3;
+					if (bDoPerception && S.ReadbackFrame[Slot] < 0)
+					{
+						const int32 NumUints = (OutSize.X / 2) * (OutSize.Y / 2) / 4;
+						FRDGBufferRef PackedBuf = Buffer(S.Packed, NumUints, TEXT("Perception.PackedMask"));
+						AddPackMaskPass(GraphBuilder, Classes, PackedBuf, OutSize);
+						if (!S.Readback[Slot].IsValid())
+						{
+							S.Readback[Slot] = MakeUnique<FRHIGPUBufferReadback>(TEXT("Perception.MaskReadback"));
+						}
+						AddEnqueueCopyPass(GraphBuilder, S.Readback[Slot].Get(), PackedBuf, NumUints * sizeof(uint32));
+						S.ReadbackFrame[Slot] = FrameIdx;
+					}
 				}
 			}
 		}
 		GraphBuilder.Execute();
 		S.Cur = 1 - Cur;
+
+		// Phase 6C: hand finished readbacks (from this or earlier frames) to the game thread.
+		const uint32 MaskBytes = (OutSize.X / 2) * (OutSize.Y / 2);
+		for (int32 k = 0; k < 3; ++k)
+		{
+			if (S.ReadbackFrame[k] >= 0 && S.Readback[k].IsValid() && S.Readback[k]->IsReady())
+			{
+				const uint8* Data = static_cast<const uint8*>(S.Readback[k]->Lock(MaskBytes));
+				{
+					FScopeLock Lock(&S.MaskLock);
+					if (S.ReadbackFrame[k] > S.LatestFrame)
+					{
+						S.LatestMask.SetNumUninitialized(MaskBytes);
+						FMemory::Memcpy(S.LatestMask.GetData(), Data, MaskBytes);
+						S.LatestFrame = S.ReadbackFrame[k];
+					}
+				}
+				S.Readback[k]->Unlock();
+				S.ReadbackFrame[k] = -1;
+			}
+		}
 	});
 
 	// Remember this frame for the next one.
@@ -476,6 +547,13 @@ void ADrivingLiveUpscaler::TickGPU(float DeltaSeconds)
 		LastLogTime = Now;
 		UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler (GPU): game thread %.1f ms | frame %.1f ms (%.0f fps) | exposure %+.1f stops | GPU cost: console 'stat gpu' -> Driving upscaler + FModelInstanceORTDmlRDG"),
 			MsGameThread, MsFrame, MsFrame > 0 ? 1000.0f / MsFrame : 0.0f, Stops);
+		if (MaskW > 0)
+		{
+			int32 NumPerceivedCars = 0;
+			for (const FDrivingPerceivedObject& O : PerceptionOut.Objects) NumPerceivedCars += O.Class == DrivingSeg::Car;
+			UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler perception: %d cars, %d objects (%d detections this frame), %d visible LiDAR points | LiDAR %.1f ms, fusion %.1f ms | result is %d frames old"),
+				NumPerceivedCars, PerceptionOut.Objects.Num(), PerceptionOut.Detections, PerceptionOut.VisiblePoints, MsLidar, MsPerception, FrameIndex - 1 - PerceptionOut.Frame);
+		}
 	}
 }
 
@@ -785,6 +863,10 @@ void ADrivingLiveUpscaler::DrawOverlay(UCanvas* Canvas, APlayerController* PC)
 			SegRT ? TEXT("Segmentation on the upscaled frame: road purple, car red, obstacle yellow") : TEXT("Segmentation off (see Output Log)") };
 		Label(Names[(int32)View], (CW - W) * 0.5f + 10, (CH - H) * 0.5f + 8);
 	}
+	if (bShowPerception && PerceptionOut.Frame >= 0)
+	{
+		DrawPerception(Canvas);
+	}
 	if (bShowTimings && bGPU)
 	{
 		Label(FString::Printf(TEXT("%s, GPU path (RDG) | game thread %.1f ms | frame %.1f ms (%.0f fps) | GPU passes: 'stat gpu'"),
@@ -796,4 +878,130 @@ void ADrivingLiveUpscaler::DrawOverlay(UCanvas* Canvas, APlayerController* PC)
 			*RuntimeName, MsCapture, MsMotion, MsModel, MsDisplay, MsFrame, MsFrame > 0 ? 1000.0f / MsFrame : 0.0f,
 			bRecordFrames ? *FString::Printf(TEXT(" | recorded %d"), Recorded) : TEXT("")), 10, CH - 30);
 	}
+}
+
+// ---------------------------------------------------------------- Phase 6C: perception
+
+void ADrivingLiveUpscaler::LoadEgoMask()
+{
+	EgoMask.Init(false, MaskW * MaskH);
+	const FString File = FPaths::IsRelative(EgoMaskPath) ? FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / EgoMaskPath) : EgoMaskPath;
+	TArray<uint8> Bytes;
+	IImageWrapperModule& Module = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+	TSharedPtr<IImageWrapper> Png = Module.CreateImageWrapper(EImageFormat::PNG);
+	TArray64<uint8> Raw;
+	if (!FFileHelper::LoadFileToArray(Bytes, *File) || !Png.IsValid() || !Png->SetCompressed(Bytes.GetData(), Bytes.Num())
+		|| !Png->GetRaw(ERGBFormat::Gray, 8, Raw) || Png->GetWidth() != MaskW * 2 || Png->GetHeight() != MaskH * 2)
+	{
+		UE_LOG(LogDrivingRL, Warning, TEXT("LiveUpscaler: no ego mask %s (or not %dx%d): the own bonnet's pixels will be used too"), *File, MaskW * 2, MaskH * 2);
+		return;
+	}
+	const int32 FW = MaskW * 2;
+	int32 Count = 0;
+	for (int32 y = 0; y < MaskH; ++y)
+	{
+		for (int32 x = 0; x < MaskW; ++x)
+		{
+			const int32 i = (2 * y) * FW + 2 * x;
+			const bool bEgo = Raw[i] > 127 || Raw[i + 1] > 127 || Raw[i + FW] > 127 || Raw[i + FW + 1] > 127;
+			EgoMask[y * MaskW + x] = bEgo;
+			Count += bEgo;
+		}
+	}
+	UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: ego mask %s (%.1f%% of the image)"), *FPaths::GetCleanFilename(File), 100.0f * Count / (MaskW * MaskH));
+}
+
+void ADrivingLiveUpscaler::RunPerception()
+{
+	if (!Gpu.IsValid())
+	{
+		return;
+	}
+	TArray<uint8> Mask;
+	int32 MaskFrame = -1;
+	{
+		FScopeLock Lock(&Gpu->MaskLock);
+		if (Gpu->LatestFrame > ProcessedFrame)
+		{
+			Mask = Gpu->LatestMask;
+			MaskFrame = Gpu->LatestFrame;
+		}
+	}
+	if (MaskFrame < 0 || Mask.Num() != MaskW * MaskH)
+	{
+		return;
+	}
+	ProcessedFrame = MaskFrame;
+	const FPerceptionPacket* Packet = Packets.Find(MaskFrame);
+	if (Packet)
+	{
+		FDrivingPerceptionInput In;
+		In.Mask = Mask.GetData();
+		In.MaskW = MaskW;
+		In.MaskH = MaskH;
+		In.Focal = 0.5f * MaskW / FMath::Tan(FMath::DegreesToRadians(Camera.FOV) * 0.5f);
+		In.Ego = EgoMask.Num() == MaskW * MaskH ? &EgoMask : nullptr;
+		In.CameraToWorld = Packet->Camera;
+		In.LidarToWorld = Packet->LidarToWorld;
+		In.Lidar = &Packet->Lidar;
+		In.Time = Packet->Time;
+		Perception.Process(In, PerceptionOut);
+		PerceptionOut.Frame = MaskFrame;
+		MsPerception = Smooth(MsPerception, PerceptionOut.Ms);
+	}
+	// Drop this frame's packet and anything older.
+	for (auto It = Packets.CreateIterator(); It; ++It)
+	{
+		if (It.Key() <= MaskFrame) It.RemoveCurrent();
+	}
+}
+
+void ADrivingLiveUpscaler::DrawPerception(UCanvas* Canvas)
+{
+	// Top-down map, bottom right: forward = up, 60 m tall. Road-edge rays white, cars red, obstacles yellow.
+	const float Size = FMath::Min(Canvas->ClipY * 0.45f, 360.0f);
+	const float X0 = Canvas->ClipX - Size - 20.0f, Y0 = Canvas->ClipY - Size - 50.0f;
+	const float Scale = Size / DrivingRoadRays::MaxRange; // px per cm
+	const FVector2D Origin(X0 + Size * 0.5f, Y0 + Size);
+	auto ToScreen = [&](float Fwd, float Right) { return Origin + FVector2D(Right * Scale, -Fwd * Scale); };
+
+	FCanvasTileItem Back(FVector2D(X0, Y0), FVector2D(Size, Size), FLinearColor(0.0f, 0.0f, 0.0f, 0.6f));
+	Back.BlendMode = SE_BLEND_Translucent;
+	Canvas->DrawItem(Back);
+
+	const FDrivingPerceptionOutput& P = PerceptionOut;
+	for (int32 i = 0; i < P.RoadRays.Num(); ++i)
+	{
+		const float A = FMath::DegreesToRadians(P.RayAnglesDeg[i]);
+		FCanvasLineItem Line(ToScreen(0, 0), ToScreen(P.RoadRays[i] * FMath::Cos(A), P.RoadRays[i] * FMath::Sin(A)));
+		Line.SetColor(FLinearColor(0.75f, 0.55f, 1.0f, 1.0f));
+		Canvas->DrawItem(Line);
+	}
+	for (const FDrivingPerceivedObject& O : P.Objects)
+	{
+		const bool bCar = O.Class == DrivingSeg::Car;
+		const FVector2D Half = bCar ? FVector2D(95.0f, 230.0f) * Scale : FVector2D(30.0f, 30.0f) * Scale; // (right, forward) in px
+		const FVector2D C = ToScreen(static_cast<float>(O.Local.X), static_cast<float>(O.Local.Y));
+		FCanvasBoxItem Box(C - FVector2D(FMath::Max(Half.X, 3.0f), FMath::Max(Half.Y, 3.0f)), FVector2D(FMath::Max(2 * Half.X, 6.0f), FMath::Max(2 * Half.Y, 6.0f)));
+		Box.SetColor(bCar ? FLinearColor(1.0f, 0.2f, 0.2f) : FLinearColor(1.0f, 0.85f, 0.0f));
+		Box.LineThickness = O.bCoasting ? 1.0f : 2.0f;
+		Canvas->DrawItem(Box);
+		if (bCar)
+		{
+			FCanvasTextItem T(C + FVector2D(8, -8), FText::FromString(FString::Printf(TEXT("#%d %.0fm"), O.TrackId, O.Nearest / 100.0f)),
+				GEngine->GetSmallFont(), FLinearColor::White);
+			Canvas->DrawItem(T);
+		}
+	}
+	FCanvasBoxItem Ego(ToScreen(0, 0) - FVector2D(4, 0), FVector2D(8, 10));
+	Ego.SetColor(FLinearColor(0.2f, 1.0f, 0.4f));
+	Canvas->DrawItem(Ego);
+
+	int32 Cars = 0, Obst = 0;
+	for (const FDrivingPerceivedObject& O : P.Objects) (O.Class == DrivingSeg::Car ? Cars : Obst)++;
+	FCanvasTextItem Info(FVector2D(X0 + 6, Y0 + 4), FText::FromString(FString::Printf(
+		TEXT("Perception: %d cars, %d obstacles | LiDAR %.1f ms, fusion %.1f ms | %d frames behind"),
+		Cars, Obst, MsLidar, MsPerception, FrameIndex - 1 - P.Frame)), GEngine->GetSmallFont(), FLinearColor::White);
+	Info.EnableShadow(FLinearColor::Black);
+	Canvas->DrawItem(Info);
 }

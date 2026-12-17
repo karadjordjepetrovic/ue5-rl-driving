@@ -41,3 +41,7 @@ DRIVINGRLSHADERS_API void AddUpscalerOutputPass(FRDGBuilder& GraphBuilder, FRDGB
 /** Phase 6B: upscaled image (planar float RGB, sRGB values) with the segmentation classes painted over it -> texture. */
 DRIVINGRLSHADERS_API void AddSegOverlayPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Output, FRDGBufferRef Classes, FRDGTextureRef OutTexture,
 	FIntPoint OutSize, bool bLinearize, float Opacity);
+
+/** Phase 6C: segmentation classes (1 float per pixel, OutSize) -> half-resolution byte mask, 4 pixels per uint32
+ *  (so the buffer's bytes are the mask, row-major). Needs (OutSize.X / 2) % 4 == 0. Packed: (OutSize.X/2)*(OutSize.Y/2)/4 uints. */
+DRIVINGRLSHADERS_API void AddPackMaskPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Classes, FRDGBufferRef Packed, FIntPoint OutSize);

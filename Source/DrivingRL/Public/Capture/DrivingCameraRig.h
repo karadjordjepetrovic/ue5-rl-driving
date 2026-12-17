@@ -162,6 +162,9 @@ public:
 	/** Set the same brightness on the input and target captures, in stops (gain 2^Stops; +1 = twice as bright). */
 	void SetExposure(float Stops);
 
+	/** Phase 6A/6C: cast the LiDAR beams now (hits in the LiDAR frame) and return the LiDAR's world pose. */
+	void ScanLidar(TArray<FDrivingLidarPoint>& Out, FTransform& OutLidarToWorld) const;
+
 	/** Phase 6A: which class a scene component belongs to (same rule for the mask and for LiDAR hits). */
 	static EDrivingSegClass ClassifyComponent(const UPrimitiveComponent* Component);
 
@@ -217,7 +220,6 @@ private:
 
 	void SetupSegmentation();
 	void CaptureSegmentation(TArray<uint8>& Out);
-	void ScanLidar(TArray<FDrivingLidarPoint>& Out, FTransform& OutLidarToWorld) const;
 
 	static void ApplyExposure(USceneCaptureComponent2D* Capture, float Stops);
 	FVector2D ApplyJitter(int32 JitterIndex);

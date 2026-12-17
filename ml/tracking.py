@@ -60,13 +60,19 @@ class Tracker:
                        for ti, t in enumerate(self.tracks) for di, d in enumerate(dets) if t.klass == d[0])
         used_t, used_d = set(), set()
         for dist, ti, di in pairs:
-            if dist > self.gate + 0.5 * np.hypot(*self.tracks[ti].vel) * DT or ti in used_t or di in used_d:
+            t = self.tracks[ti]
+            # a new track has no velocity yet: allow it to have moved like a fast car (40 m/s) since it was seen
+            gate = self.gate + (4000.0 * DT if t.hits < 2 else 0.5 * np.hypot(*t.vel) * DT)
+            if dist > gate or ti in used_t or di in used_d:
                 continue
             used_t.add(ti), used_d.add(di)
             t, z = self.tracks[ti], dets[di][1][:2]
             r = z - t.pred
             t.pos = t.pred + self.a * r
-            t.vel = t.vel + self.b * r / DT
+            if t.hits < 2:  # first match: velocity straight from the two positions
+                t.vel, t.pos = r / DT, z.copy()
+            else:
+                t.vel = t.vel + self.b * r / DT
             t.hits += 1
             t.misses = 0
             t.det = dets[di][2]

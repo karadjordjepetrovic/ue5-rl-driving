@@ -9,6 +9,7 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "Vehicle/DrivingPawn.h"
+#include "Async/ParallelFor.h"
 
 namespace
 {
@@ -320,10 +321,15 @@ void UDrivingCameraRig::ScanLidar(TArray<FDrivingLidarPoint>& Out, FTransform& O
 
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(DrivingLidar), true /* complex: exact road surface */, Self);
 	const FVector Origin = OutLidarToWorld.GetLocation();
-	Out.Reserve(NumAz * NumCh);
+	UWorld* World = GetWorld();
 
-	for (int32 ch = 0; ch < NumCh; ++ch)
+	// One beam (channel) per task: scene queries only read the physics scene, so they can run in parallel.
+	TArray<TArray<FDrivingLidarPoint>> PerChannel;
+	PerChannel.SetNum(NumCh);
+	ParallelFor(NumCh, [&](int32 ch)
 	{
+		TArray<FDrivingLidarPoint>& ChOut = PerChannel[ch];
+		ChOut.Reserve(NumAz);
 		const float Elev = NumCh == 1 ? Settings.LidarLowerDeg
 			: FMath::Lerp(Settings.LidarLowerDeg, Settings.LidarUpperDeg, static_cast<float>(ch) / (NumCh - 1));
 		const float CE = FMath::Cos(FMath::DegreesToRadians(Elev)), SE = FMath::Sin(FMath::DegreesToRadians(Elev));
@@ -334,9 +340,9 @@ void UDrivingCameraRig::ScanLidar(TArray<FDrivingLidarPoint>& Out, FTransform& O
 			const FVector End = Origin + OutLidarToWorld.TransformVectorNoScale(LocalDir) * Settings.LidarRange;
 
 			FHitResult Hit;
-			if (GetWorld()->LineTraceSingleByChannel(Hit, Origin, End, ECC_Visibility, Params))
+			if (World->LineTraceSingleByChannel(Hit, Origin, End, ECC_Visibility, Params))
 			{
-				FDrivingLidarPoint& P = Out.AddDefaulted_GetRef();
+				FDrivingLidarPoint& P = ChOut.AddDefaulted_GetRef();
 				P.Local = FVector3f(OutLidarToWorld.InverseTransformPositionNoScale(Hit.ImpactPoint));
 				P.Class = static_cast<uint8>(ClassifyComponent(Hit.GetComponent()));
 				// Same rule as the mask: road pieces count as road only where the surface faces up (not tunnel arches or walls).
@@ -347,6 +353,11 @@ void UDrivingCameraRig::ScanLidar(TArray<FDrivingLidarPoint>& Out, FTransform& O
 				P.Actor = Hit.GetActor();
 			}
 		}
+	});
+	Out.Reserve(NumAz * NumCh);
+	for (const TArray<FDrivingLidarPoint>& ChOut : PerChannel)
+	{
+		Out.Append(ChOut);
 	}
 }
 
