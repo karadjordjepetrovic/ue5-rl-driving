@@ -1,0 +1,152 @@
+{
+  "perception": {
+    "car 0-20 m": {
+      "true": 244,
+      "detections": 672,
+      "found %": 87.29508196721312,
+      "false %": 68.30357142857143,
+      "position error m": 0.1082483275633996,
+      "distance error m": 0.07656674763377527
+    },
+    "car 20-40 m": {
+      "true": 213,
+      "detections": 491,
+      "found %": 91.54929577464789,
+      "false %": 60.28513238289206,
+      "position error m": 0.2945751100924272,
+      "distance error m": 0.0492235585660128
+    },
+    "car 40-80 m": {
+      "true": 144,
+      "detections": 285,
+      "found %": 58.333333333333336,
+      "false %": 70.52631578947368,
+      "position error m": 0.4538424859157368,
+      "distance error m": 0.0818919976181906
+    },
+    "obstacle 0-20 m": {
+      "true": 332,
+      "detections": 365,
+      "found %": 67.16867469879519,
+      "false %": 38.35616438356164,
+      "position error m": 0.07456534625225868,
+      "distance error m": 0.04761727245962806
+    },
+    "obstacle 20-40 m": {
+      "true": 380,
+      "detections": 334,
+      "found %": 61.31578947368421,
+      "false %": 30.838323353293415,
+      "position error m": 0.05090930473011184,
+      "distance error m": 0.037891027264168535
+    },
+    "obstacle 40-80 m": {
+      "true": 16,
+      "detections": 85,
+      "found %": 56.25,
+      "false %": 89.41176470588235,
+      "position error m": 0.057679611845072545,
+      "distance error m": 0.0
+    }
+  },
+  "perception, no shape check": {
+    "car 0-20 m": {
+      "true": 244,
+      "detections": 1163,
+      "found %": 96.31147540983606,
+      "false %": 79.79363714531384,
+      "position error m": 0.14894168198914293,
+      "distance error m": 0.11501913130223139
+    },
+    "car 20-40 m": {
+      "true": 213,
+      "detections": 1267,
+      "found %": 96.71361502347418,
+      "false %": 83.74112075769534,
+      "position error m": 0.29284966411972224,
+      "distance error m": 0.0494835374497998
+    },
+    "car 40-80 m": {
+      "true": 144,
+      "detections": 1112,
+      "found %": 93.05555555555556,
+      "false %": 87.94964028776978,
+      "position error m": 0.5774440915490454,
+      "distance error m": 0.10516121657030525
+    },
+    "obstacle 0-20 m": {
+      "true": 332,
+      "detections": 822,
+      "found %": 90.06024096385542,
+      "false %": 63.503649635036496,
+      "position error m": 0.08402360066871564,
+      "distance error m": 0.05937144801704914
+    },
+    "obstacle 20-40 m": {
+      "true": 380,
+      "detections": 1152,
+      "found %": 84.21052631578948,
+      "false %": 72.30902777777777,
+      "position error m": 0.057846046363094476,
+      "distance error m": 0.04502027686937679
+    },
+    "obstacle 40-80 m": {
+      "true": 16,
+      "detections": 732,
+      "found %": 68.75,
+      "false %": 98.49726775956285,
+      "position error m": 0.06221819289929159,
+      "distance error m": 0.011418801304012462
+    }
+  },
+  "oracle (true labels)": {
+    "car 0-20 m": {
+      "true": 244,
+      "detections": 225,
+      "found %": 86.06557377049181,
+      "false %": 6.666666666666667,
+      "position error m": 0.04515691655565553,
+      "distance error m": 0.0028255846753175635
+    },
+    "car 20-40 m": {
+      "true": 213,
+      "detections": 229,
+      "found %": 90.14084507042253,
+      "false %": 16.157205240174672,
+      "position error m": 0.16313613683137632,
+      "distance error m": 0.016766119738334216
+    },
+    "car 40-80 m": {
+      "true": 144,
+      "detections": 141,
+      "found %": 72.22222222222223,
+      "false %": 26.24113475177305,
+      "position error m": 0.4103297448747021,
+      "distance error m": 0.17491491621665156
+    },
+    "obstacle 0-20 m": {
+      "true": 332,
+      "detections": 291,
+      "found %": 87.65060240963855,
+      "false %": 0.0,
+      "position error m": 0.0,
+      "distance error m": 0.0
+    },
+    "obstacle 20-40 m": {
+      "true": 380,
+      "detections": 275,
+      "found %": 72.36842105263158,
+      "false %": 0.0,
+      "position error m": 0.0,
+      "distance error m": 0.0
+    },
+    "obstacle 40-80 m": {
+      "true": 16,
+      "detections": 14,
+      "found %": 87.5,
+      "false %": 0.0,
+      "position error m": 0.0,
+      "distance error m": 0.0
+    }
+  }
+}
