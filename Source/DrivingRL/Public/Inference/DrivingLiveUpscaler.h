@@ -21,7 +21,8 @@ enum class EDrivingUpscalerView : uint8
 	SideBySide,  // left: low-res input (bilinear), right: model
 	Model,       // model output, full screen
 	Input,       // low-res input stretched, full screen
-	Native       // supersampled native 1280x720 (needs bCaptureNative)
+	Native,      // supersampled native 1280x720 (needs bCaptureNative)
+	Segmentation // Phase 6B: model output with the segmentation classes painted over it (GPU path, bSegmentation)
 };
 
 /**
@@ -91,6 +92,22 @@ public:
 	/** Model off: show what the input looks like with history reset every frame. */
 	UPROPERTY(EditAnywhere, Category = "Upscaler|View")
 	bool bPaused = false;
+
+	// --- Phase 6B: segmentation on the upscaled frame
+
+	/**
+	 * Run the segmentation network on every upscaled frame (GPU path only): it reads the upscaler's output
+	 * buffer directly, so nothing leaves the GPU. Shown with View = Segmentation.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Upscaler|Segmentation")
+	bool bSegmentation = true;
+
+	UPROPERTY(EditAnywhere, Category = "Upscaler|Segmentation", meta = (EditCondition = "bSegmentation"))
+	FString SegModelPath = TEXT("ml/exports/seg2_ts1/seg2_ts1_fp16.onnx");
+
+	/** How strongly the class colours cover the image (road purple, car red, obstacle yellow). */
+	UPROPERTY(EditAnywhere, Category = "Upscaler|Segmentation", meta = (EditCondition = "bSegmentation", ClampMin = 0, ClampMax = 1))
+	float SegOpacity = 0.5f;
 
 	// --- Exposure: picked like the dataset (log-average luminance), adapted slowly
 
@@ -163,6 +180,10 @@ private:
 	TObjectPtr<UTextureRenderTarget2D> OutputRT;
 	UPROPERTY(Transient)
 	TObjectPtr<UNNEModelData> RdgModelData;
+	UPROPERTY(Transient)
+	TObjectPtr<UNNEModelData> SegModelData;
+	UPROPERTY(Transient)
+	TObjectPtr<UTextureRenderTarget2D> SegRT;
 	TSharedPtr<FDrivingUpscalerGpuState> Gpu;
 	float MsGameThread = 0.0f;
 	FDelegateHandle DrawHandle;

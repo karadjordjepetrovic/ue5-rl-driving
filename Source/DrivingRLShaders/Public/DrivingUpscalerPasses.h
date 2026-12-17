@@ -37,3 +37,7 @@ DRIVINGRLSHADERS_API void AddUpscalerInputPasses(FRDGBuilder& GraphBuilder, cons
 
 /** Model output (planar float RGB in [0,1], sRGB-encoded values) -> texture. bLinearize: write linear colour (for float render targets). */
 DRIVINGRLSHADERS_API void AddUpscalerOutputPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Output, FRDGTextureRef OutTexture, FIntPoint OutSize, bool bLinearize);
+
+/** Phase 6B: upscaled image (planar float RGB, sRGB values) with the segmentation classes painted over it -> texture. */
+DRIVINGRLSHADERS_API void AddSegOverlayPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Output, FRDGBufferRef Classes, FRDGTextureRef OutTexture,
+	FIntPoint OutSize, bool bLinearize, float Opacity);

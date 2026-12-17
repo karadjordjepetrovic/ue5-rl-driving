@@ -161,3 +161,33 @@ void UnpackOutputCS(uint3 Id : SV_DispatchThreadID)
 	}
 	OutTex[Id.xy] = float4(C, 1.0);
 }
+
+// ---------------------------------------------------------------- Phase 6B: segmentation overlay
+
+Buffer<float> Classes;   // class id per output pixel (0 background, 1 road, 2 car, 3 obstacle)
+float SegOpacity;
+RWTexture2D<float4> SegTex;
+
+[numthreads(8, 8, 1)]
+void SegOverlayCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(int2(Id.xy) >= OutSize))
+	{
+		return;
+	}
+	const uint M = OutSize.x * OutSize.y;
+	const uint i = Id.y * OutSize.x + Id.x;
+	float3 C = saturate(float3(Output[i], Output[M + i], Output[2 * M + i]));
+	const int K = int(Classes[i] + 0.5);
+	// Same colours as ml/check_seg.py: road purple, car red, obstacle yellow (sRGB values).
+	const float3 Palette[4] = { float3(0, 0, 0), float3(0.667, 0.235, 0.863), float3(1.0, 0.157, 0.157), float3(1.0, 0.824, 0.0) };
+	if (K > 0 && K < 4)
+	{
+		C = lerp(C, Palette[K], SegOpacity);
+	}
+	if (bLinearize)
+	{
+		C = SrgbToLinear(C);
+	}
+	SegTex[Id.xy] = float4(C, 1.0);
+}

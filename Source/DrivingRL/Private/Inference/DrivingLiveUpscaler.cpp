@@ -75,6 +75,14 @@ struct FDrivingUpscalerGpuState
 	bool bFailed = false;
 	TRefCountPtr<FRDGPooledBuffer> Inp, Depth[2], Motion, Valid, Out[2];
 	int32 Cur = 0;
+
+	// Phase 6B: segmentation network, run on the upscaler's output buffer
+	TSharedPtr<UE::NNE::IModelRDG> SegModel;
+	TSharedPtr<UE::NNE::IModelInstanceRDG> SegInstance;
+	TArray<UE::NNE::FTensorShape> SegShapes;
+	bool bSegShapesSet = false;
+	bool bSegFailed = false;
+	TRefCountPtr<FRDGPooledBuffer> Classes;
 };
 
 ADrivingLiveUpscaler::ADrivingLiveUpscaler()
@@ -208,6 +216,14 @@ bool ADrivingLiveUpscaler::Setup()
 		OutputRT->ClearColor = FLinearColor::Black;
 		OutputRT->InitCustomFormat(OW, OH, PF_FloatRGBA, true);
 		OutputRT->UpdateResourceImmediate(true);
+		if (Gpu.IsValid() && Gpu->SegInstance.IsValid())
+		{
+			SegRT = NewObject<UTextureRenderTarget2D>(this);
+			SegRT->bCanCreateUAV = true;
+			SegRT->ClearColor = FLinearColor::Black;
+			SegRT->InitCustomFormat(OW, OH, PF_FloatRGBA, true);
+			SegRT->UpdateResourceImmediate(true);
+		}
 		if (bRecordFrames)
 		{
 			UE_LOG(LogDrivingRL, Warning, TEXT("LiveUpscaler: recording frames needs the CPU path (Use GPU off)"));
@@ -255,6 +271,48 @@ bool ADrivingLiveUpscaler::SetupGPU(const FString& File)
 		Model.InputShapes.Add(TArray<uint32>(Gpu->Shapes.Last().GetData()));
 		Model.InputNames.Add(D.GetName());
 	}
+
+	// Phase 6B: segmentation network (optional; the upscaler runs without it).
+	if (bSegmentation)
+	{
+		const FString SegFile = FPaths::IsRelative(SegModelPath) ? FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / SegModelPath) : SegModelPath;
+		TArray<uint8> SegBytes;
+		if (!FFileHelper::LoadFileToArray(SegBytes, *SegFile))
+		{
+			UE_LOG(LogDrivingRL, Warning, TEXT("LiveUpscaler: segmentation model %s not found (ml/seg_export.py): running without segmentation"), *SegFile);
+		}
+		else
+		{
+			SegModelData = NewObject<UNNEModelData>(this);
+			SegModelData->Init(TEXT("onnx"), TConstArrayView64<uint8>(SegBytes.GetData(), SegBytes.Num()));
+			if (Runtime->CanCreateModelRDG(SegModelData) == EResultStatus::Ok)
+			{
+				Gpu->SegModel = Runtime->CreateModelRDG(SegModelData);
+				Gpu->SegInstance = Gpu->SegModel.IsValid() ? Gpu->SegModel->CreateModelInstanceRDG() : nullptr;
+			}
+			bool bShapeOk = false;
+			if (Gpu->SegInstance.IsValid())
+			{
+				for (const FTensorDesc& D : Gpu->SegInstance->GetInputTensorDescs())
+				{
+					Gpu->SegShapes.Add(FTensorShape::MakeFromSymbolic(D.GetShape()));
+				}
+				const TArray<uint32> Expect = { 1u, 3u, (uint32)Camera.Height, (uint32)Camera.Width };
+				bShapeOk = Gpu->SegShapes.Num() == 1 && TArray<uint32>(Gpu->SegShapes[0].GetData()) == Expect;
+			}
+			if (!bShapeOk)
+			{
+				UE_LOG(LogDrivingRL, Warning, TEXT("LiveUpscaler: segmentation model %s could not be created or doesn't take 1x3x%dx%d: running without segmentation"),
+					*FPaths::GetCleanFilename(SegFile), Camera.Height, Camera.Width);
+				Gpu->SegInstance.Reset();
+				Gpu->SegModel.Reset();
+			}
+			else
+			{
+				UE_LOG(LogDrivingRL, Display, TEXT("LiveUpscaler: segmentation %s on the upscaled frame (View = Segmentation)"), *FPaths::GetCleanFilename(SegFile));
+			}
+		}
+	}
 	return true;
 }
 
@@ -298,13 +356,15 @@ void ADrivingLiveUpscaler::TickGPU(float DeltaSeconds)
 	FTextureRenderTargetResource* ColorRes = Rig->GetInputRT()->GameThread_GetRenderTargetResource();
 	FTextureRenderTargetResource* DepthRes = Rig->GetDepthRT()->GameThread_GetRenderTargetResource();
 	FTextureRenderTargetResource* OutRes = OutputRT->GameThread_GetRenderTargetResource();
+	FTextureRenderTargetResource* SegRes = SegRT ? SegRT->GameThread_GetRenderTargetResource() : nullptr;
+	const float SegAlpha = SegOpacity;
 	const float JitterData[2] = { static_cast<float>(Jitter.X), static_cast<float>(Jitter.Y) };
 	const int32 N = IW * IH, M = OW * OH;
 	const FIntPoint OutSize(OW, OH);
 	const bool bLinearize = bOutputLinearize;
 
 	ENQUEUE_RENDER_COMMAND(DrivingLiveUpscalerGPU)(
-		[State = Gpu, Frame = MoveTemp(Frame), ColorRes, DepthRes, OutRes, J0 = JitterData[0], J1 = JitterData[1], N, M, OutSize, bLinearize]
+		[State = Gpu, Frame = MoveTemp(Frame), ColorRes, DepthRes, OutRes, SegRes, SegAlpha, J0 = JitterData[0], J1 = JitterData[1], N, M, OutSize, bLinearize]
 		(FRHICommandListImmediate& RHICmdList) mutable
 	{
 		using namespace UE::NNE;
@@ -367,6 +427,32 @@ void ADrivingLiveUpscaler::TickGPU(float DeltaSeconds)
 			S.bFailed = true;
 		}
 		AddUpscalerOutputPass(GraphBuilder, Out, OutTex, OutSize, bLinearize);
+
+		// Phase 6B: segmentation reads the upscaler's output buffer directly (planar RGB, 1x3xHxW).
+		if (S.SegInstance.IsValid() && !S.bSegFailed && SegRes)
+		{
+			if (!S.bSegShapesSet)
+			{
+				S.bSegFailed = S.SegInstance->SetInputTensorShapes(S.SegShapes) != EResultStatus::Ok;
+				S.bSegShapesSet = true;
+			}
+			if (!S.bSegFailed)
+			{
+				FRDGBufferRef Classes = Buffer(S.Classes, M, TEXT("Segmentation.Classes"));
+				const FTensorBindingRDG SegIn{ Out };
+				const FTensorBindingRDG SegOut{ Classes };
+				if (S.SegInstance->EnqueueRDG(GraphBuilder, MakeArrayView(&SegIn, 1), MakeArrayView(&SegOut, 1)) != EResultStatus::Ok)
+				{
+					UE_LOG(LogDrivingRL, Error, TEXT("LiveUpscaler: segmentation EnqueueRDG failed"));
+					S.bSegFailed = true;
+				}
+				else
+				{
+					FRDGTextureRef SegTex = RegisterExternalTexture(GraphBuilder, SegRes->GetRenderTargetTexture(), TEXT("Segmentation.Tex"));
+					AddSegOverlayPass(GraphBuilder, Out, Classes, SegTex, OutSize, bLinearize, SegAlpha);
+				}
+			}
+		}
 		GraphBuilder.Execute();
 		S.Cur = 1 - Cur;
 	});
@@ -691,10 +777,12 @@ void ADrivingLiveUpscaler::DrawOverlay(UCanvas* Canvas, APlayerController* PC)
 	}
 	else
 	{
-		UTexture* Tex = View == EDrivingUpscalerView::Model ? OutTex : View == EDrivingUpscalerView::Input ? InTex : NatTex;
+		UTexture* Tex = View == EDrivingUpscalerView::Model ? OutTex : View == EDrivingUpscalerView::Input ? InTex
+			: View == EDrivingUpscalerView::Segmentation ? (SegRT ? static_cast<UTexture*>(SegRT.Get()) : OutTex) : NatTex;
 		const float H = FMath::Min(CH, CW * OH / OW), W = H * OW / OH;
 		DrawImage(Tex, (CW - W) * 0.5f, (CH - H) * 0.5f, W, H);
-		const TCHAR* Names[] = { TEXT(""), TEXT("Neural upscaler"), TEXT("Input (bilinear)"), TEXT("Native (supersampled)") };
+		const TCHAR* Names[] = { TEXT(""), TEXT("Neural upscaler"), TEXT("Input (bilinear)"), TEXT("Native (supersampled)"),
+			SegRT ? TEXT("Segmentation on the upscaled frame: road purple, car red, obstacle yellow") : TEXT("Segmentation off (see Output Log)") };
 		Label(Names[(int32)View], (CW - W) * 0.5f + 10, (CH - H) * 0.5f + 8);
 	}
 	if (bShowTimings && bGPU)

@@ -22,6 +22,7 @@ IMPLEMENT_MODULE(FDrivingRLShadersModule, DrivingRLShaders);
 
 DECLARE_GPU_STAT_NAMED(DrivingUpscalerInputs, TEXT("Driving upscaler: inputs + motion"));
 DECLARE_GPU_STAT_NAMED(DrivingUpscalerOutput, TEXT("Driving upscaler: output"));
+DECLARE_GPU_STAT_NAMED(DrivingSegOverlay, TEXT("Driving segmentation: overlay"));
 
 class FDrivingPackInputsCS : public FGlobalShader
 {
@@ -137,4 +138,37 @@ void AddUpscalerOutputPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Output, FRDG
 	P->OutTex = GraphBuilder.CreateUAV(OutTexture);
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DrivingUpscaler.UnpackOutput"),
 		TShaderMapRef<FDrivingUnpackOutputCS>(ShaderMap), P, FComputeShaderUtils::GetGroupCount(OutSize, FIntPoint(8, 8)));
+}
+
+class FDrivingSegOverlayCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FDrivingSegOverlayCS);
+	SHADER_USE_PARAMETER_STRUCT(FDrivingSegOverlayCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntPoint, OutSize)
+		SHADER_PARAMETER(uint32, bLinearize)
+		SHADER_PARAMETER(float, SegOpacity)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<float>, Output)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<float>, Classes)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, SegTex)
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FDrivingSegOverlayCS, "/DrivingRL/DrivingUpscaler.usf", "SegOverlayCS", SF_Compute);
+
+void AddSegOverlayPass(FRDGBuilder& GraphBuilder, FRDGBufferRef Output, FRDGBufferRef Classes, FRDGTextureRef OutTexture,
+	FIntPoint OutSize, bool bLinearize, float Opacity)
+{
+	RDG_EVENT_SCOPE_STAT(GraphBuilder, DrivingSegOverlay, "DrivingSegOverlay");
+	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+	FDrivingSegOverlayCS::FParameters* P = GraphBuilder.AllocParameters<FDrivingSegOverlayCS::FParameters>();
+	P->OutSize = OutSize;
+	P->bLinearize = bLinearize ? 1u : 0u;
+	P->SegOpacity = Opacity;
+	P->Output = GraphBuilder.CreateSRV(Output, PF_R32_FLOAT);
+	P->Classes = GraphBuilder.CreateSRV(Classes, PF_R32_FLOAT);
+	P->SegTex = GraphBuilder.CreateUAV(OutTexture);
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DrivingSegmentation.Overlay"),
+		TShaderMapRef<FDrivingSegOverlayCS>(ShaderMap), P, FComputeShaderUtils::GetGroupCount(OutSize, FIntPoint(8, 8)));
 }
