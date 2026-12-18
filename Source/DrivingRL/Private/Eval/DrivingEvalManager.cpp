@@ -99,6 +99,11 @@ void ADrivingEvalManager::BeginPlay()
 		Interactor->bUseRaySensor = bUseRaySensor;
 		Interactor->bUseLaneSensor = bUseLaneSensor;
 		Interactor->bUseEgoState = bUseEgoState;
+		Interactor->bUseImu = bUseImu;
+		Interactor->bUseRadar = bUseRadar;
+		Interactor->bUsePerception = bUsePerception;
+		Interactor->bUseTrackObservation = bUseTrackObservation;
+		Interactor->Perception = Perception;
 		Interactor->LaneSettings = LaneSensor;
 		Interactor->RaySettings = RaySensor;
 		Interactor->SetupInteractor(ManagerRef);

@@ -5,7 +5,76 @@
 #include "Sensors/RaySensorComponent.h"
 #include "DrivingInteractor.generated.h"
 
+class ADrivingPawn;
+
 class ATrackSpline;
+class ADrivingLiveUpscaler;
+
+/** Phase 6D: where the perception inputs come from. */
+UENUM(BlueprintType)
+enum class EDrivingPerceptionSource : uint8
+{
+	/** From the game's true state (cheap, for training many cars), with the errors measured in 6C added. */
+	Truth,
+	/** From the live camera + LiDAR perception (ADrivingLiveUpscaler on this car); cars without it fall back to Truth. */
+	Live,
+};
+
+/** Sizes of the perception inputs (outside the class: an exported class can't have constexpr members). */
+namespace DrivingPerceptionObs
+{
+	constexpr int32 NumRoadRays = 17;       // -40 .. +40 deg every 5 deg, same as FDrivingPerception
+	constexpr int32 NumObjects = 6;         // nearest objects
+	constexpr int32 ValuesPerObject = 6;    // x, y, vx, vy (car frame, relative), is car, present
+	constexpr float RayMin = 400.0f, RayMax = 6000.0f;
+}
+
+/**
+ * Phase 6D: perception inputs -- road-edge rays and the nearest objects, as the camera + LiDAR stack reports them.
+ * The Truth source imitates that stack's view and errors (numbers from ml/fusion.py, ml/tracking.py, Dec 17).
+ */
+USTRUCT(BlueprintType)
+struct DRIVINGRL_API FDrivingPerceptionObsSettings
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = "Perception")
+	EDrivingPerceptionSource Source = EDrivingPerceptionSource::Truth;
+
+	/** Truth road-edge rays: road = within this distance of the track centre line. */
+	UPROPERTY(EditAnywhere, Category = "Perception", meta = (Units = "cm"))
+	float RoadHalfWidth = 1080.0f;
+
+	/** Truth objects: only what the camera covers (+- this angle, up to ObjectRange), and not hidden behind a closer car. */
+	UPROPERTY(EditAnywhere, Category = "Perception", meta = (Units = "deg"))
+	float FovHalfAngle = 45.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Perception", meta = (Units = "cm"))
+	float ObjectRange = 8000.0f;
+
+	/** Add the perception stack's errors to Truth: missed objects, position / velocity noise, fake objects. */
+	UPROPERTY(EditAnywhere, Category = "Perception|Truth noise")
+	bool bTruthNoise = true;
+
+	/** Chance a car is seen, at 0-20 / 20-40 / 40-80 m (measured: 80% / 87% / 56%). */
+	UPROPERTY(EditAnywhere, Category = "Perception|Truth noise")
+	FVector CarDetection = FVector(0.80, 0.87, 0.56);
+
+	/** Chance an obstacle (cone) is seen, at 0-20 / 20-40 / 40-80 m (measured: 67% / 61% / 56%). */
+	UPROPERTY(EditAnywhere, Category = "Perception|Truth noise")
+	FVector ObstacleDetection = FVector(0.67, 0.61, 0.56);
+
+	/** Standard deviation of position (measured 0.1-0.5 m) and velocity (measured ~1.8 m/s) errors. */
+	UPROPERTY(EditAnywhere, Category = "Perception|Truth noise", meta = (Units = "cm"))
+	float PositionNoise = 30.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Perception|Truth noise", meta = (Units = "cm/s"))
+	float VelocityNoise = 180.0f;
+
+	/** Chance per observation of one fake car (camera mistakes on walls that pass the shape check). */
+	UPROPERTY(EditAnywhere, Category = "Perception|Truth noise", meta = (ClampMin = 0, ClampMax = 1))
+	float FakeObjectChance = 0.3f;
+};
 
 /**
  * "Lane perception" observation, shaped like the output of a camera lane-detection system instead of map points:
@@ -67,6 +136,10 @@ struct DRIVINGRL_API FLaneSensorSettings
  * Lane sensor (optional):   Lane[5 + curvatures] replaces Track: lane offset, heading error, edge distances, curvature ahead.
  * Ego state (optional):     Ego[3] = own top speed, last steering, last throttle/brake (what the car's own CAN bus reports).
  * Ray sensor (optional):    Rays { Distance[N], IsCar[N], Closing[N] } from the car's URaySensorComponent.
+ * IMU (optional, 6D):       Imu[3] = yaw rate (gyroscope), forward and sideways acceleration (accelerometer).
+ * Radar (optional, 6D):     Radar[3] = range, closing speed and "detected" for the nearest car in a narrow forward cone.
+ * Perception (optional, 6D): RoadRays[17] (how far the road reaches, -40..40 deg) + Objects[6 x 6] (nearest cars /
+ *                           obstacles: x, y, relative vx, vy in the car frame, is car, present), Truth or Live.
  * Actions:                  Struct { Steering, ThrottleBrake }, both floats.
  *
  * All observations are expressed in the car's frame (egocentric).
@@ -129,6 +202,45 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseRaySensor"))
 	FRaySensorSettings RaySettings;
 
+	/** Phase 6D: the car's IMU -- gyroscope yaw rate and accelerometer (forward / sideways), with small sensor noise. */
+	UPROPERTY(EditAnywhere, Category = "Observations")
+	bool bUseImu = false;
+
+	/**
+	 * Phase 6D: forward radar -- range and closing speed of the nearest car inside a narrow cone ahead, if it is not hidden
+	 * behind something (one line of sight check). Measures closing speed directly, which tracking from camera + LiDAR
+	 * does only roughly (~2 m/s error).
+	 */
+	UPROPERTY(EditAnywhere, Category = "Observations")
+	bool bUseRadar = false;
+
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseRadar", Units = "cm"))
+	float RadarRange = 15000.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseRadar", Units = "deg"))
+	float RadarHalfAngle = 10.0f;
+
+	/** Range noise as a fraction of the range, and closing-speed noise (standard deviations). */
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseRadar"))
+	float RadarRangeNoise = 0.005f;
+
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUseRadar", Units = "cm/s"))
+	float RadarSpeedNoise = 30.0f;
+
+	/**
+	 * The track centre line samples (the perfect map: stage A / B). Off = no map at all, for agents that should drive
+	 * from their sensors and perception only (Phase 6D). Ignored when the lane sensor is on (it replaces the samples).
+	 */
+	UPROPERTY(EditAnywhere, Category = "Observations")
+	bool bUseTrackObservation = true;
+
+	/** Phase 6D: road-edge rays + nearest objects from perception (see FDrivingPerceptionObsSettings). */
+	UPROPERTY(EditAnywhere, Category = "Observations")
+	bool bUsePerception = false;
+
+	UPROPERTY(EditAnywhere, Category = "Observations", meta = (EditCondition = "bUsePerception"))
+	FDrivingPerceptionObsSettings Perception;
+
 	/** Read the car's TeacherRaySensor instead of its RaySensor (teacher interactor while recording). */
 	bool bUseTeacherRaySensor = false;
 
@@ -141,9 +253,35 @@ public:
 	/** The lane observation values for a car (exposed for debugging). */
 	void ComputeLaneValues(const AActor& Car, TArray<float>& OutValues) const;
 
+	/** Phase 6D sensor values (normalized, as fed to the network); exposed for debugging and the live perception path. */
+	void ComputeImuValues(const ADrivingPawn& Car, int32 AgentId, TArray<float>& OutValues);
+	void ComputeRadarValues(const ADrivingPawn& Car, TArray<float>& OutValues);
+	/** Rays: NumRoadRays values (distance / RayMax). Objects: NumObjects x ValuesPerObject. Returns true if the live source was used. */
+	bool ComputePerceptionValues(const ADrivingPawn& Car, TArray<float>& OutRays, TArray<float>& OutObjects);
+
+	/** Diagnostics: how many perception observations came from the live stack vs truth. */
+	int64 DiagPerceptionLive = 0;
+	int64 DiagPerceptionTruth = 0;
+
 	virtual void SpecifyAgentObservation_Implementation(FLearningAgentsObservationSchemaElement& OutObservationSchemaElement, ULearningAgentsObservationSchema* InObservationSchema) override;
 	virtual void GatherAgentObservation_Implementation(FLearningAgentsObservationObjectElement& OutObservationObjectElement, ULearningAgentsObservationObject* InObservationObject, const int32 AgentId) override;
 
 	virtual void SpecifyAgentAction_Implementation(FLearningAgentsActionSchemaElement& OutActionSchemaElement, ULearningAgentsActionSchema* InActionSchema) override;
 	virtual void PerformAgentAction_Implementation(const ULearningAgentsActionObject* InActionObject, const FLearningAgentsActionObjectElement& InActionObjectElement, const int32 AgentId) override;
+
+private:
+	// IMU: acceleration = change of velocity since the agent's previous observation.
+	TArray<FVector> ImuPrevVelocity;
+	TArray<double> ImuPrevTime;
+	FRandomStream SensorNoise{ 1234 };
+
+	// Truth perception
+	struct FPerceivedTruth { FVector2D Pos, RelVel; bool bCar; float Range, Bearing; };
+	void TruthRoadRays(const ADrivingPawn& Car, TArray<float>& OutRays) const;
+	void TruthObjects(const ADrivingPawn& Car, TArray<FPerceivedTruth>& OutObjects);
+	float Gauss(float Sigma);
+	TArray<FVector> ObstaclePositions; // world, gathered once from actors tagged "Obstacle"
+	bool bObstaclesGathered = false;
+	TMap<TWeakObjectPtr<ADrivingPawn>, TWeakObjectPtr<ADrivingLiveUpscaler>> LiveByCar;
+	bool bLiveSearched = false;
 };

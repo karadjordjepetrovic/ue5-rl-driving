@@ -158,6 +158,25 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
 	bool bUseEgoState = false;
 
+	/** Track centre line samples (the perfect map). Off = no map: Phase 6D agents drive from sensors and perception only. Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUseTrackObservation = true;
+
+	/** Phase 6D: IMU inputs (gyroscope yaw rate, accelerometer). Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUseImu = false;
+
+	/** Phase 6D: forward radar inputs (range and closing speed of the car ahead). Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUseRadar = false;
+
+	/** Phase 6D: perception inputs -- road-edge rays + nearest objects (Truth for training, Live with the camera + LiDAR stack). Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
+	bool bUsePerception = false;
+
+	UPROPERTY(EditAnywhere, Category = "Eval|Policy", meta = (EditCondition = "bUsePerception"))
+	FDrivingPerceptionObsSettings Perception;
+
 	/** Must match training. */
 	UPROPERTY(EditAnywhere, Category = "Eval|Policy")
 	bool bUseRaySensor = false;

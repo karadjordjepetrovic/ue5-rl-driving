@@ -2,6 +2,25 @@
 
 One entry per run. Newest first.
 
+## #26 — P6: driving from perception, no map (2026-12-17/18)
+
+- **Inputs:** ego state, IMU (yaw rate, forward / sideways acceleration), forward radar (range, closing speed, detected; +-10 deg, 150 m, line of sight), droplet LiDAR (24 rays), perception from the Truth source: road-edge rays (17, -40..+40 deg, 4-60 m) + 6 nearest objects (x, y, relative vx, vy, is car, present) within the camera's +-45 deg / 80 m, hidden ones removed, with the errors measured in Phase 6C (per-range misses, 0.3 m / 1.8 m/s noise, a fake car in 30% of observations). **No track samples, no lane sensor.** Same rewards as v7. 16 agents, 4 traffic, collisions on, speed limits 70-160 km/h. `DA_DrivingP6_*`.
+- **A first run (7 h) is not valid:** with the lane sensor off the observation fell back to the 13 look-ahead track samples (the perfect map); the live upscaler also ran alongside (15-17 fps). A new switch, *Use Track Observation*, removes the map.
+- **Training (~10 h, 13,700 iterations):** return -1 -> ~150 by iteration ~4,500, then a plateau at ~155-165 (v7: ~190-200). Terminations per window fell ~6x (15,800 -> 2,500). Per 30 s: clean overtakes 5 -> 21, dirty ~5, collisions flat at ~18-23 (~12-15 at fault) after the first hour.
+- **Eval (`P6_speeds`, same test as v7):**
+
+| Run | Flying laps | Mean lap | Lap std | Mean speed | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty |
+|---|---|---|---|---|---|---|---|---|
+| v7 (perfect lane sensor) | 239 | 38.52 s | 1.76 s | 84.8 km/h | 87 | 138 (69) | 0.42 | 192 / 15 |
+| P6 | 175 | 39.87 s | 0.85 s | 80.3 km/h | 179 + 2 flips | 754 (394) | 2.35 | 39 / 80 |
+| P6, Truth noise off at eval | 224 | 39.64 s | 0.73 s | 80.9 km/h | 82 + 1 flip | 652 (363) | 2.06 | 15 / 58 |
+
+Findings:
+- **Road following works without a map:** laps 3.5% slower than v7, half the lap spread, half the steering changes.
+- **Off-tracks are one spot:** 164 of 181 (74 of 82 without noise) at 700-720 m along the track, at a median 16 km/h, i.e. cars pushed off in a slow pile-up; elsewhere 17 vs v7's 87.
+- **Avoidance is the weak point:** 5.7x more collisions per km than v7, most overtakes end in contact. Perception noise explains only ~12% of it.
+- Suspects: no view of the road beside the car (road-edge rays only cover +-40 deg ahead; v7 knew its lateral position exactly), and ~60 more inputs with the same network size. Next: P6r (v7 inputs with the lane sensor replaced by road-edge rays only) to separate the two.
+
 ## #25 — ts1: distilled student upscaler (2026-12-15)
 
 - **Setup:** U-Net channels 24/48/72 (**0.28M parameters**, a quarter of tu2), trained 40k steps (~2.8 h, 0.25 s/step) on L1 + temporal loss **plus L1 to the teacher's output** (tu2, frozen, run on the same 8-frame clip with its own history), weight 1.0. `train.py --teacher tu2`.

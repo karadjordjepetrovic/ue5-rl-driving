@@ -130,6 +130,9 @@ public:
 
 	const FDrivingPerceptionOutput& GetPerception() const { return PerceptionOut; }
 
+	/** The car carrying the camera (null before it has started). */
+	const ADrivingPawn* GetCameraCar() const { return Car.Get(); }
+
 	// --- Exposure: picked like the dataset (log-average luminance), adapted slowly
 
 	UPROPERTY(EditAnywhere, Category = "Upscaler|Exposure")

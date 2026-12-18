@@ -85,10 +85,22 @@ void ADrivingTrainingManager::BeginPlay()
 	Interactor->bUseRaySensor = bUseRaySensor;
 	Interactor->bUseLaneSensor = bUseLaneSensor;
 	Interactor->bUseEgoState = bUseEgoState;
+	Interactor->bUseImu = bUseImu;
+	Interactor->bUseRadar = bUseRadar;
+	Interactor->bUsePerception = bUsePerception;
+	Interactor->bUseTrackObservation = bUseTrackObservation;
+	Interactor->Perception = Perception;
 	Interactor->LaneSettings = LaneSensor;
 	Interactor->RaySettings = RaySensor;
 	Interactor->SetupInteractor(ManagerRef);
 	ULearningAgentsInteractor* InteractorRef = Interactor;
+	if (bUseImu || bUseRadar || bUsePerception)
+	{
+		UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: Phase 6D inputs -- map (track samples) %s, IMU %s, radar %s (range %.0f m, +-%.0f deg), perception %s (%s, truth noise %s)"),
+			(bUseTrackObservation && !bUseLaneSensor) ? TEXT("ON") : TEXT("OFF"), bUseImu ? TEXT("ON") : TEXT("off"), bUseRadar ? TEXT("ON") : TEXT("off"), Interactor->RadarRange / 100.0f, Interactor->RadarHalfAngle,
+			bUsePerception ? TEXT("ON") : TEXT("off"), Perception.Source == EDrivingPerceptionSource::Live ? TEXT("live") : TEXT("truth"),
+			Perception.bTruthNoise ? TEXT("on") : TEXT("off"));
+	}
 
 	// 3. Policy (encoder + policy + decoder) and critic.
 	// Inference always loads the saved weights; only training may start from scratch.
