@@ -92,8 +92,14 @@ void UDrivingInteractor::SpecifyAgentObservation_Implementation(FLearningAgentsO
 	if (bUsePerception)
 	{
 		using namespace DrivingPerceptionObs;
-		Root.Add(DrivingNames::RoadRays, ULearningAgentsObservations::SpecifyContinuousObservation(InObservationSchema, NumRoadRays, FLearningAgentsObservationNormalizationSettings(), true, DrivingNames::RoadRays));
-		Root.Add(DrivingNames::Objects, ULearningAgentsObservations::SpecifyContinuousObservation(InObservationSchema, NumObjects * ValuesPerObject, FLearningAgentsObservationNormalizationSettings(), true, DrivingNames::Objects));
+		if (Perception.bRoadRays)
+		{
+			Root.Add(DrivingNames::RoadRays, ULearningAgentsObservations::SpecifyContinuousObservation(InObservationSchema, NumRoadRays, FLearningAgentsObservationNormalizationSettings(), true, DrivingNames::RoadRays));
+		}
+		if (Perception.bObjects)
+		{
+			Root.Add(DrivingNames::Objects, ULearningAgentsObservations::SpecifyContinuousObservation(InObservationSchema, NumObjects * ValuesPerObject, FLearningAgentsObservationNormalizationSettings(), true, DrivingNames::Objects));
+		}
 	}
 
 	OutObservationSchemaElement = ULearningAgentsObservations::SpecifyStructObservation(InObservationSchema, Root);
@@ -221,8 +227,14 @@ void UDrivingInteractor::GatherAgentObservation_Implementation(FLearningAgentsOb
 	{
 		TArray<float> RoadRays, Objects;
 		(ComputePerceptionValues(*Car, RoadRays, Objects) ? DiagPerceptionLive : DiagPerceptionTruth)++;
-		Root.Add(DrivingNames::RoadRays, ULearningAgentsObservations::MakeContinuousObservation(InObservationObject, RoadRays, true, DrivingNames::RoadRays));
-		Root.Add(DrivingNames::Objects, ULearningAgentsObservations::MakeContinuousObservation(InObservationObject, Objects, true, DrivingNames::Objects));
+		if (Perception.bRoadRays)
+		{
+			Root.Add(DrivingNames::RoadRays, ULearningAgentsObservations::MakeContinuousObservation(InObservationObject, RoadRays, true, DrivingNames::RoadRays));
+		}
+		if (Perception.bObjects)
+		{
+			Root.Add(DrivingNames::Objects, ULearningAgentsObservations::MakeContinuousObservation(InObservationObject, Objects, true, DrivingNames::Objects));
+		}
 	}
 
 	OutObservationObjectElement = ULearningAgentsObservations::MakeStructObservation(InObservationObject, Root);

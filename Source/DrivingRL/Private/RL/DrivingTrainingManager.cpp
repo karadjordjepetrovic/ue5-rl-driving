@@ -96,18 +96,25 @@ void ADrivingTrainingManager::BeginPlay()
 	ULearningAgentsInteractor* InteractorRef = Interactor;
 	if (bUseImu || bUseRadar || bUsePerception)
 	{
-		UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: Phase 6D inputs -- map (track samples) %s, IMU %s, radar %s (range %.0f m, +-%.0f deg), perception %s (%s, truth noise %s)"),
+		UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: Phase 6D inputs -- map (track samples) %s, IMU %s, radar %s (range %.0f m, +-%.0f deg), perception %s (road rays %s, objects %s, %s, truth noise %s)"),
 			(bUseTrackObservation && !bUseLaneSensor) ? TEXT("ON") : TEXT("OFF"), bUseImu ? TEXT("ON") : TEXT("off"), bUseRadar ? TEXT("ON") : TEXT("off"), Interactor->RadarRange / 100.0f, Interactor->RadarHalfAngle,
-			bUsePerception ? TEXT("ON") : TEXT("off"), Perception.Source == EDrivingPerceptionSource::Live ? TEXT("live") : TEXT("truth"),
+			bUsePerception ? TEXT("ON") : TEXT("off"), Perception.bRoadRays ? TEXT("on") : TEXT("off"), Perception.bObjects ? TEXT("on") : TEXT("off"), Perception.Source == EDrivingPerceptionSource::Live ? TEXT("live") : TEXT("truth"),
 			Perception.bTruthNoise ? TEXT("on") : TEXT("off"));
 	}
 
 	// 3. Policy (encoder + policy + decoder) and critic.
 	// Inference always loads the saved weights; only training may start from scratch.
 	const bool bReinit = (Mode == EDrivingMode::Train || Mode == EDrivingMode::Clone) && bReinitializeNetworks;
-	if (Mode == EDrivingMode::Infer && (!EncoderNetwork || !PolicyNetwork || !DecoderNetwork))
+	const bool bDAggerRecord = Mode == EDrivingMode::Record && bDAgger;
+	if (bDAggerRecord && RecordDriver != EDrivingRecordDriver::Teacher)
 	{
-		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: Infer mode needs the trained Encoder/Policy/Decoder network assets."));
+		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: DAgger needs Record Driver = Teacher (the teacher labels the student's driving)."));
+		SetActorTickEnabled(false);
+		return;
+	}
+	if ((Mode == EDrivingMode::Infer || bDAggerRecord) && (!EncoderNetwork || !PolicyNetwork || !DecoderNetwork))
+	{
+		UE_LOG(LogDrivingRL, Error, TEXT("DrivingTrainingManager: Infer mode and DAgger recording need the trained Encoder/Policy/Decoder network assets (the student)."));
 		SetActorTickEnabled(false);
 		return;
 	}
@@ -119,7 +126,7 @@ void ADrivingTrainingManager::BeginPlay()
 		return;
 	}
 
-	if (Mode != EDrivingMode::Record)
+	if (Mode != EDrivingMode::Record || bDAggerRecord)
 	{
 		Policy = ULearningAgentsPolicy::MakePolicy(
 			ManagerRef, InteractorRef, ULearningAgentsPolicy::StaticClass(), TEXT("DrivingPolicy"),
@@ -271,6 +278,11 @@ void ADrivingTrainingManager::BeginPlay()
 		UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: RECORD into '%s' (%s), driver %s, %d cars. Stop Play to save the recording, then Save All."),
 			*Recording->GetName(), bReinitializeRecording ? TEXT("new") : TEXT("appending"),
 			RecordDriver == EDrivingRecordDriver::Teacher ? TEXT("TEACHER policy") : TEXT("BASELINE script"), Cars.Num());
+		if (bDAgger)
+		{
+			UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: DAgger ON -- the student drives %d of %d cars, the teacher drives %d; every car is labelled with the teacher's action."),
+				Cars.Num() - GetNumDAggerTeacherCars(), Cars.Num(), GetNumDAggerTeacherCars());
+		}
 	}
 
 	UE_LOG(LogDrivingRL, Display, TEXT("DrivingTrainingManager: %s, %d agents, stage %s observations (%d look-ahead samples to %.0f m), memory %s, track %.0f m, lane sensor %s, ego state %s, rays %s (%s, %d rays), car collisions %s, traffic %d, speed limits %s"),
@@ -497,6 +509,11 @@ bool ADrivingTrainingManager::SetupTeacher()
 	return true;
 }
 
+int32 ADrivingTrainingManager::GetNumDAggerTeacherCars() const
+{
+	return FMath::Clamp(FMath::RoundToInt(DAggerTeacherShare * Cars.Num()), 0, Cars.Num());
+}
+
 void ADrivingTrainingManager::TickRecord()
 {
 	// 1. What the STUDENT sees now (before the driver acts, so the observation never contains the answer).
@@ -512,6 +529,27 @@ void ADrivingTrainingManager::TickRecord()
 	RecordController->EvaluateController();
 	Recorder->AddExperience();
 	RecordedSteps += Cars.Num();
+
+	// 4. DAgger: the label is stored, now the student takes the wheel (its controls replace the teacher's),
+	//    except on the cars the teacher keeps driving.
+	if (bDAgger && Policy)
+	{
+		const int32 NumTeacherCars = GetNumDAggerTeacherCars();
+		TArray<FVector2f> TeacherControls;
+		TeacherControls.SetNum(NumTeacherCars);
+		for (int32 i = 0; i < NumTeacherCars; ++i)
+		{
+			TeacherControls[i] = Cars[i] ? FVector2f(Cars[i]->GetLastSteer(), Cars[i]->GetLastThrottleBrake()) : FVector2f::ZeroVector;
+		}
+		Policy->RunInference(0.0f);
+		for (int32 i = 0; i < NumTeacherCars; ++i)
+		{
+			if (Cars[i])
+			{
+				Cars[i]->ApplyControls(TeacherControls[i].X, TeacherControls[i].Y);
+			}
+		}
+	}
 
 	RespawnLostCars();
 	ClearContacts();

@@ -41,6 +41,14 @@ struct DRIVINGRL_API FDrivingPerceptionObsSettings
 	UPROPERTY(EditAnywhere, Category = "Perception")
 	EDrivingPerceptionSource Source = EDrivingPerceptionSource::Truth;
 
+	/** Include the road-edge rays (17 inputs). Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Perception")
+	bool bRoadRays = true;
+
+	/** Include the nearest objects (6 x 6 inputs). Changing it needs fresh networks. */
+	UPROPERTY(EditAnywhere, Category = "Perception")
+	bool bObjects = true;
+
 	/** Truth road-edge rays: road = within this distance of the track centre line. */
 	UPROPERTY(EditAnywhere, Category = "Perception", meta = (Units = "cm"))
 	float RoadHalfWidth = 1080.0f;

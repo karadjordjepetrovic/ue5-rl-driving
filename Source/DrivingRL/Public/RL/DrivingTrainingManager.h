@@ -268,6 +268,18 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
 	FDrivingTeacherSettings Teacher;
 
+	/**
+	 * Record with DAgger: the STUDENT (Encoder/Policy/Decoder networks above, e.g. the clone) drives, and the teacher only
+	 * labels what it would have done in the student's situation. The recording then contains recoveries from the
+	 * student's own mistakes. Needs Record Driver = Teacher. Use Reinitialize Recording off to add to the earlier data.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation", meta = (EditCondition = "RecordDriver == EDrivingRecordDriver::Teacher"))
+	bool bDAgger = false;
+
+	/** DAgger: share of the cars the teacher still drives (the first cars); the student drives the rest. 0 = the student drives every car. */
+	UPROPERTY(EditAnywhere, Category = "Driving|Imitation", meta = (EditCondition = "bDAgger", ClampMin = "0", ClampMax = "1"))
+	float DAggerTeacherShare = 0.5f;
+
 	UPROPERTY(EditAnywhere, Category = "Driving|Imitation")
 	FPurePursuitSettings RecordBaselineController;
 
@@ -354,6 +366,7 @@ private:
 	bool bCloneDone = false;
 
 	bool SetupTeacher();
+	int32 GetNumDAggerTeacherCars() const;
 	void TickRecord();
 	void TickClone();
 	void RespawnLostCars();
