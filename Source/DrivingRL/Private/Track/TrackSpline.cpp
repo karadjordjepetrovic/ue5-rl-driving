@@ -1,4 +1,6 @@
 #include "Track/TrackSpline.h"
+#include "DrawDebugHelpers.h"
+#include "DrivingRL.h"
 #include "Components/SplineComponent.h"
 #include "Engine/World.h"
 #include "CollisionQueryParams.h"
@@ -404,4 +406,37 @@ bool ATrackSpline::CopyFromLandscapeSpline(AActor* Actor)
 		Spline->GetNumberOfSplinePoints(), GetLength() / 100.0f, WidthAvg / 100.0f, WidthMin / 100.0f);
 
 	return true;
+}
+
+void ATrackSpline::ShowDistanceMarkers()
+{
+	UWorld* World = GetWorld();
+	if (!World || !Spline)
+	{
+		return;
+	}
+	FlushPersistentDebugLines(World);
+	const float Length = GetLength();
+	for (float D = 0.0f; D < Length; D += MarkerSpacingM * 100.0f)
+	{
+		const FVector P = Spline->GetLocationAtDistanceAlongSpline(D, ESplineCoordinateSpace::World);
+		DrawDebugLine(World, P, P + FVector(0, 0, 800), FColor::Cyan, true, -1.0f, 0, 25.0f);
+	}
+	const float H = FMath::Clamp(HighlightDistanceM * 100.0f, 0.0f, Length);
+	const FVector P = Spline->GetLocationAtDistanceAlongSpline(H, ESplineCoordinateSpace::World);
+	const FVector Right = Spline->GetRightVectorAtDistanceAlongSpline(H, ESplineCoordinateSpace::World);
+	DrawDebugLine(World, P, P + FVector(0, 0, 3000), FColor::Red, true, -1.0f, 0, 60.0f);
+	DrawDebugSphere(World, P + FVector(0, 0, 3000), 300.0f, 12, FColor::Red, true, -1.0f, 0, 20.0f);
+	DrawDebugLine(World, P - Right * 1080.0f + FVector(0, 0, 30), P + Right * 1080.0f + FVector(0, 0, 30), FColor::Red, true, -1.0f, 0, 25.0f);
+	DrawDebugLine(World, P - Right * 800.0f + FVector(0, 0, 60), P + Right * 800.0f + FVector(0, 0, 60), FColor::Yellow, true, -1.0f, 0, 25.0f);
+	UE_LOG(LogDrivingRL, Display, TEXT("Track distance %.0f m is at world (%.0f, %.0f, %.0f): red pillar. Red bar = 10.8 m each side (road for the perception inputs), yellow = 8 m (eval off-track limit), cyan pillars every %.0f m."),
+		H / 100.0f, P.X, P.Y, P.Z, MarkerSpacingM);
+}
+
+void ATrackSpline::ClearDistanceMarkers()
+{
+	if (UWorld* World = GetWorld())
+	{
+		FlushPersistentDebugLines(World);
+	}
 }

@@ -12,3 +12,6 @@ DerivedDataCache/
 Plugins/*/Binaries/
 Plugins/*/Intermediate/
 *.slnx
+
+# Imitation recordings: large, recreated with Record mode
+Content/Learning/REC_P7*.uasset

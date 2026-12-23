@@ -2,6 +2,47 @@
 
 One entry per run. Newest first.
 
+## #28 — IL3: v7 teacher, 8 m road rays (2026-12-22)
+
+- **Why:** TTR3 (#27's teacher) is from the fast but crash-prone time-trial line; v7 is the best driver on the speed-limit test and still sees more than the student (map-based lane sensor, curvature to 50 m). And the truth road-edge rays used the real road half width (10.8 m) while training and eval end at 8 m — the same mismatch #13 fixed for the lane sensor — so agents were told "road" 2.8 m beyond where they get punished.
+- **Recording `REC_P7b`:** v7 drives (lane sensor 50 m / 10 m, Road Half Width 800, ego, droplet 24); student inputs = P6r with **Perception Road Half Width 800**; speed limits 70-160, 16 cars + 4 traffic; 15.4 car-hours. v7 collides ~3.5x less per minute than TTR3 did. (A first attempt had the *student's* lane sensor on by mistake and was discarded.)
+- **IL3_0:** clone from scratch, 10,000 iterations. Eval as #27.
+
+| Run | Flying laps | Best | Mean | Std | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty | Mean speed |
+|---|---|---|---|---|---|---|---|---|---|
+| v7 (map, RL) | 239 | 35.7 s | 38.5 s | 1.8 s | 87 | 138 (69) | 0.41 | 192 / 15 | 84.8 km/h |
+| P6r (RL, road rays) | 49 | 37.4 s | 45.4 s | 9.5 s | 280 + 20 flips | 1860 (1069) | 7.91 | 236 / 973 | 71.8 km/h |
+| IL2_1 (TTR3 teacher, DAgger 1) | 53 | 32.4 s | 38.4 s | 2.0 s | 426 + 13 flips | 1700 (893) | 5.39 | 390 / 526 | 81.5 km/h |
+| **IL3_0 (v7 teacher, clone)** | **105** | 46.3 s | 56.3 s | 10.1 s | **108 + 8 flips** | 1644 (940) | 8.38 | 109 / 744 | 58.6 km/h |
+
+Findings:
+- **Staying on the road is almost solved:** off-tracks 426 → 108 (v7: 87), cars go ~110 s between off-tracks (IL2: ~29 s), twice as many finished laps as any perception agent. The 410 m tunnel-exit spot is gone (3 events).
+- **But slow and pushy:** mean speed 59 km/h (v7 85), and most overtakes are dirty; collisions per km are the highest so far because fewer km are driven.
+- 680-720 m (hairpin) is still 91 of 116 off-tracks.
+- Next: DAgger rounds on `REC_P7b`, then the PPO fine-tune (speed and collision rewards).
+
+## #27 — Phase 7: P6r retrained, IL2 clone + DAgger round 1 (2026-12-21/22)
+
+- **P6r lost and retrained:** the Dec 18 P6r networks were never saved (only held in memory); the assets on disk were still copies of P6. Retrained overnight with the same inputs (~10.5 h, return ~186-195). The training manager now auto-saves the networks every 30 min and when Play stops (Driving|Saving).
+- **Teacher recording `REC_P7`:** TTR3 (map) drives, P6r student inputs recorded (no map, droplet 24, ego, road rays, no objects/IMU/radar), speed limits 70-160, 16 cars + 4 traffic; ~27.6 car-hours.
+- **IL2_0:** clone from scratch, 10,000 iterations. **IL2_1:** DAgger round 1 — the IL2_0 student drives 8 of 16 cars, the teacher labels every car (~11.9 car-hours appended), then 5,000 more cloning iterations.
+- **Eval:** 24 cars, speed limits spread 70-160 km/h, no traffic, 10 min (the correct test, as V7_speeds).
+
+| Run | Flying laps | Best | Mean | Std | Off-tracks | Collisions (at fault) | Collisions/km | Overtakes clean / dirty |
+|---|---|---|---|---|---|---|---|---|
+| v7 (map, RL) | 239 | 35.7 s | 38.5 s | 1.8 s | 87 | 138 (69) | 0.41 | 192 / 15 |
+| P6 (RL, all perception inputs) | 69 | 38.6 s | 41.5 s | 1.9 s | 317 + 4 flips | 1538 (820) | 5.22 | 144 / 187 |
+| P6r (RL, road rays only) | 49 | 37.4 s | 45.4 s | 9.5 s | 280 + 20 flips | 1860 (1069) | 7.91 | 236 / 973 |
+| IL2_0 (clone) | 34 | 32.5 s | 38.8 s | 9.0 s | 433 + 12 flips | 1768 (928) | 5.63 | 350 / 518 |
+| **IL2_1 (DAgger 1)** | **53** | **32.4 s** | **38.4 s** | **2.0 s** | 426 + 13 flips | 1700 (893) | 5.39 | 390 / 526 |
+
+Findings:
+- **The clone drives this time** (IL1 in #18 had no laps): road-edge rays and recording with speed limits close most of the gap between teacher and student inputs.
+- **DAgger round 1 made laps consistent** (std 9.0 → 2.0 s, laps 34 → 53, mean lap equal to v7) but did not reduce off-tracks or collisions yet.
+- **IL2_1 vs P6r (same inputs, RL from scratch):** fewer collisions (5.4 vs 7.9 / km), half the dirty overtakes, 7 s faster mean lap; more off-tracks.
+- **Off-tracks are two spots:** 680-720 m (168) and 380-440 m (184) are 80% of IL2_1's off-tracks. At 680-720 m every perception agent leaves the track ~7.9 m from the centre line and ~1.7 m above it (P6/P6r at 9-15 km/h, i.e. stuck; IL2 at ~56 km/h); most of these are under 8 m horizontally and count as off-track only because of the height. At 380-440 m IL2 runs wide at ~73 km/h on flat ground (P6/P6r never do).
+- Next: DAgger rounds 2-3 (teacher share 0.25, 0); look at 700 m in the level.
+
 ## #26 — P6: driving from perception, no map (2026-12-17/18)
 
 - **Inputs:** ego state, IMU (yaw rate, forward / sideways acceleration), forward radar (range, closing speed, detected; +-10 deg, 150 m, line of sight), droplet LiDAR (24 rays), perception from the Truth source: road-edge rays (17, -40..+40 deg, 4-60 m) + 6 nearest objects (x, y, relative vx, vy, is car, present) within the camera's +-45 deg / 80 m, hidden ones removed, with the errors measured in Phase 6C (per-range misses, 0.3 m / 1.8 m/s noise, a fake car in 30% of observations). **No track samples, no lane sensor.** Same rewards as v7. 16 agents, 4 traffic, collisions on, speed limits 70-160 km/h. `DA_DrivingP6_*`.

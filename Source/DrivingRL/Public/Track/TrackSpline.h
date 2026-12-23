@@ -56,6 +56,20 @@ public:
 	// --- Editor helper: build a circular track.
 
 	/** Replace all spline points with a circle (world space). Each point is snapped down onto the ground. */
+	/** Editor: a tall red pillar at Highlight Distance along the track, a red bar 10.8 m to each side (the road the perception
+	 *  inputs assume), a yellow bar 8 m to each side (the eval's off-track limit), and cyan pillars every Marker Spacing. */
+	UFUNCTION(CallInEditor, Category = "Track|Distance Markers")
+	void ShowDistanceMarkers();
+
+	UFUNCTION(CallInEditor, Category = "Track|Distance Markers")
+	void ClearDistanceMarkers();
+
+	UPROPERTY(EditAnywhere, Category = "Track|Distance Markers", meta = (Units = "m", ClampMin = 0))
+	float HighlightDistanceM = 700.0f;
+
+	UPROPERTY(EditAnywhere, Category = "Track|Distance Markers", meta = (Units = "m", ClampMin = 10))
+	float MarkerSpacingM = 100.0f;
+
 	UFUNCTION(CallInEditor, Category = "Track|Make Circle")
 	void MakeCircle();
 

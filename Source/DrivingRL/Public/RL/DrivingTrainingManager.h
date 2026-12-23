@@ -269,6 +269,17 @@ protected:
 	FDrivingTeacherSettings Teacher;
 
 	/**
+	 * Editor only: write the network assets (Train, Clone) and the Recording asset (Record) to disk when Play stops,
+	 * and the networks every Auto Save Minutes while training, so the results survive a closed editor without Save All.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Driving|Saving")
+	bool bAutoSave = true;
+
+	/** Real-time minutes between saves while training/cloning (0 = only when Play stops). */
+	UPROPERTY(EditAnywhere, Category = "Driving|Saving", meta = (EditCondition = "bAutoSave", ClampMin = "0"))
+	float AutoSaveMinutes = 30.0f;
+
+	/**
 	 * Record with DAgger: the STUDENT (Encoder/Policy/Decoder networks above, e.g. the clone) drives, and the teacher only
 	 * labels what it would have done in the student's situation. The recording then contains recoveries from the
 	 * student's own mistakes. Needs Record Driver = Teacher. Use Reinitialize Recording off to add to the earlier data.
@@ -367,12 +378,14 @@ private:
 
 	bool SetupTeacher();
 	int32 GetNumDAggerTeacherCars() const;
+	void SaveLearningAssets(const TCHAR* Why);
 	void TickRecord();
 	void TickClone();
 	void RespawnLostCars();
 
 	FRandomStream SpawnRng;
 	double LastStatsTime = 0.0;
+	double LastAutoSaveTime = 0.0;
 	double LastStatsSimTime = 0.0;
 	struct FStatsSnapshot
 	{

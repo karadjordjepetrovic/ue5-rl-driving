@@ -109,6 +109,14 @@ void ADrivingEvalManager::BeginPlay()
 		Interactor->SetupInteractor(ManagerRef);
 		ULearningAgentsInteractor* InteractorRef = Interactor;
 
+		// The networks only load if these inputs match training exactly (compare with the training log's input lines).
+		UE_LOG(LogDrivingRL, Display, TEXT("Eval '%s' inputs: networks %s | look-ahead %s, track observation (map) %s, lane sensor %s, ego state %s, rays %s (%d), IMU %s, radar %s, perception %s (road rays %s, objects %s)"),
+			*RunLabel, EncoderNetwork ? *EncoderNetwork->GetName() : TEXT("none"),
+			bUseLookahead ? TEXT("ON") : TEXT("off"), bUseTrackObservation ? TEXT("ON") : TEXT("off"), bUseLaneSensor ? TEXT("ON") : TEXT("off"),
+			bUseEgoState ? TEXT("ON") : TEXT("off"), bUseRaySensor ? TEXT("ON") : TEXT("off"), bUseRaySensor ? RaySensor.GetNumRays() : 0,
+			bUseImu ? TEXT("ON") : TEXT("off"), bUseRadar ? TEXT("ON") : TEXT("off"), bUsePerception ? TEXT("ON") : TEXT("off"),
+			Perception.bRoadRays ? TEXT("on") : TEXT("off"), Perception.bObjects ? TEXT("on") : TEXT("off"));
+
 		Policy = ULearningAgentsPolicy::MakePolicy(
 			ManagerRef, InteractorRef, ULearningAgentsPolicy::StaticClass(), TEXT("EvalPolicy"),
 			EncoderNetwork, PolicyNetwork, DecoderNetwork,

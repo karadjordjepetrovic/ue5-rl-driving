@@ -14,6 +14,12 @@
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "TimerManager.h"
+#include "HAL/PlatformTime.h"
+#if WITH_EDITOR
+#include "Misc/PackageName.h"
+#include "UObject/Package.h"
+#include "UObject/SavePackage.h"
+#endif
 
 ADrivingTrainingManager::ADrivingTrainingManager()
 {
@@ -313,6 +319,21 @@ void ADrivingTrainingManager::Tick(float DeltaSeconds)
 		return;
 	}
 
+	// Periodic auto-save of the networks while they are being trained (wall-clock time, not sim time).
+	if (bAutoSave && AutoSaveMinutes > 0.0f && (Mode == EDrivingMode::Train || (Mode == EDrivingMode::Clone && !bCloneDone)))
+	{
+		const double Now = FPlatformTime::Seconds();
+		if (LastAutoSaveTime == 0.0)
+		{
+			LastAutoSaveTime = Now;
+		}
+		else if (Now - LastAutoSaveTime > AutoSaveMinutes * 60.0)
+		{
+			LastAutoSaveTime = Now;
+			SaveLearningAssets(TEXT("periodic"));
+		}
+	}
+
 	if (Mode == EDrivingMode::Clone)
 	{
 		TickClone();
@@ -402,6 +423,10 @@ void ADrivingTrainingManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	{
 		UE_LOG(LogDrivingRL, Display, TEXT("Training stopped: %d episode resets, %d off-track terminations. Save the network assets to keep the weights."),
 			TrainingEnv->NumResets, TrainingEnv->NumTerminations);
+	}
+	if (bReady && Mode != EDrivingMode::Infer)
+	{
+		SaveLearningAssets(TEXT("Play stopped"));
 	}
 	Super::EndPlay(EndPlayReason);
 }
@@ -512,6 +537,58 @@ bool ADrivingTrainingManager::SetupTeacher()
 int32 ADrivingTrainingManager::GetNumDAggerTeacherCars() const
 {
 	return FMath::Clamp(FMath::RoundToInt(DAggerTeacherShare * Cars.Num()), 0, Cars.Num());
+}
+
+void ADrivingTrainingManager::SaveLearningAssets(const TCHAR* Why)
+{
+#if WITH_EDITOR
+	if (!bAutoSave)
+	{
+		return;
+	}
+	TArray<UObject*> Assets;
+	if (Mode == EDrivingMode::Train || Mode == EDrivingMode::Clone)
+	{
+		Assets.Add(EncoderNetwork);
+		Assets.Add(PolicyNetwork);
+		Assets.Add(DecoderNetwork);
+	}
+	if (Mode == EDrivingMode::Train)
+	{
+		Assets.Add(CriticNetwork);
+	}
+	if (Mode == EDrivingMode::Record)
+	{
+		Assets.Add(Recording);
+	}
+
+	TArray<FString> Names;
+	for (UObject* Asset : Assets)
+	{
+		if (!Asset)
+		{
+			continue;
+		}
+		UPackage* Package = Asset->GetPackage();
+		if (!Package || Package->HasAnyFlags(RF_Transient) || Package->GetName().StartsWith(TEXT("/Temp")))
+		{
+			continue;
+		}
+		const FString Filename = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Public | RF_Standalone;
+		Args.SaveFlags = SAVE_NoError;
+		if (UPackage::SavePackage(Package, Asset, *Filename, Args))
+		{
+			Names.Add(Asset->GetName());
+		}
+		else
+		{
+			UE_LOG(LogDrivingRL, Warning, TEXT("Auto-save FAILED for %s: use Save All."), *Asset->GetName());
+		}
+	}
+	UE_LOG(LogDrivingRL, Display, TEXT("Auto-saved to disk (%s): %s"), Why, Names.Num() ? *FString::Join(Names, TEXT(", ")) : TEXT("nothing"));
+#endif
 }
 
 void ADrivingTrainingManager::TickRecord()
